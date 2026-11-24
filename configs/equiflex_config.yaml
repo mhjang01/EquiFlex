@@ -89,21 +89,11 @@ loss:
   angle_buffer: 0.05
   angle_huber_cutoff: 5.0
 
-  # vdW definition mirrors the inference guidance (buffer 0.225, cutoff 6.0,
-  # active_scale 0.10, max term off). Weights are set by gradient balance, not
-  # copied from guidance: with vdw 5 / active 1 / torsion 5 the step-6000 probe
-  # (scratchpad gradprobe.py) gave torsion 88%, vdw 0.2%, vdw_active 1% of the
-  # physics-group gradient norm. Muon ignores overall scale and ConFIG balances
-  # flow vs physics by direction, so only the within-physics shares matter.
-  vdw_weight: 1.0            # unified hinge term; gradient probe on step-17k weights -> ~0.55 of the physics gradient
-  vdw_active_weight: 0.0     # folded into the hinge term
-  vdw_max_weight: 0.0
-  vdw_buffer: 0.20           # crystal: 1.2% of ligand atoms inside this bound (3.5% at 0.15)
+  # Unified per-ligand-atom vdW hinge term over all nonbonded pairs
+  vdw_weight: 1.0
+  vdw_buffer: 0.20
   vdw_cutoff: 6.0
-  vdw_form: hinge             # per-ligand-atom hinge (p^2+2p) over all nonbonded pairs
   vdw_rec_rec_ratio: 0.15     # receptor-receptor pairs (both atoms movable) at 15% of ligand-pair weight
-  vdw_active_scale: 0.10
-  vdw_max_alpha: 40.0
 
   # Planarity support for aromatic/sp2 groups. This is not true rigid-ring
   # enforcement, but it helps bond/angle terms resist vdW-driven bending.

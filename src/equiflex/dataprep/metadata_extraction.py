@@ -73,11 +73,15 @@ def add_ligand_reference_data(lig_data: Dict) -> Dict:
     if ref_data is not None and ref_data['ref_coords'] is not None:
         lig_data['ref_coords'] = ref_data['ref_coords']
         lig_data['sp2_torsion_indices'] = ref_data['sp2_torsion_indices']
+        lig_data['chiral_atom_indices'] = ref_data['chiral_atom_indices']
         lig_data['constraint_matrix'] = ref_data['constraint_matrix']
     else:
         n_atoms = len(atoms)
         lig_data['ref_coords'] = np.zeros((n_atoms, 3), dtype=np.float32)
         lig_data['sp2_torsion_indices'] = get_sp2_torsion_indices(atoms, bonds)
+        lig_data['chiral_atom_indices'] = (
+            get_chiral_atom_indices(mol) if mol is not None else np.empty((0, 5), dtype=np.int64)
+        )
         lig_data['constraint_matrix'] = None
 
     return lig_data

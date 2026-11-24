@@ -6,7 +6,6 @@ import cuequivariance_torch as cuet
 from typing import Optional
 
 import math
-from torch_scatter import scatter
 
 
 def _cuet_fp32(op, *args):
@@ -109,38 +108,6 @@ class AdaLN(nn.Module):
     def _initialize_weights(self):
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
-
-
-class ConditionedTransition(nn.Module):
-    '''
-    Conditioned transition module from AF3
-    '''
-    def __init__(self,
-                 in_dim: int):
-        super().__init__()
-        self.adaln = AdaLN(in_dim)
-        self.swish = nn.SiLU()
-        self.sigmoid = nn.Sigmoid()
-        self.w1 = nn.Linear(in_dim, in_dim * 2, bias=False)
-        self.w2 = nn.Linear(in_dim, in_dim, bias=False)
-        self.w3 = nn.Linear(in_dim, in_dim, bias=True)
-        self._initialize_weights()
-
-        
-    def forward(self, x: torch.Tensor, c: torch.Tensor):
-        x = self.adaln(x, c)
-        g, d = self.w1(x).chunk(2, dim=-1)
-        x_ = self.swish(g) * d
-        x = self.sigmoid(self.w3(c)) * self.w2(x_)
-        
-        return x
-    
-    def _initialize_weights(self):
-        # w3 init bias to -2.0
-        nn.init.constant_(self.w3.bias, -2.0)
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
 
 
 class MultiHeadAttention(nn.Module):
@@ -340,11 +307,8 @@ class TimeEmbedder(nn.Module):
 
 
 class PairwiseFeatureEmbedderWithConstraints(nn.Module):
-    '''
-    V5 variant: uses nn.Linear for mask_embedder instead of FCLayer.
-    FCLayer wraps LayerNorm(1) which collapses scalar input to 0,
-    killing gradient through the mask embedding path.
-    '''
+    """Embed pairwise ref-coord distogram, bond features, distance bounds, and block mask."""
+
     def __init__(self,
                  hidden_dim: int,
                  out_dim: int):

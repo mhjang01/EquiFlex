@@ -8,32 +8,35 @@ set, so an inference pocket cannot drift from the one the model was trained on.
 
 Residue numbers are ``residue['resnum']`` as ``parse_structure`` assigns them:
 mmCIF ``label_seq_id``, or for PDB input the 1-based index among the chain's
-standard amino-acid residues in file order (modified residues such as MSE are
-skipped, so this is not the author number and not a plain position count).
-Take them from this script rather than counting by hand; they are what
-``run_inference.py`` expects.
+standard amino-acid residues in file order. Take them from this script rather
+than counting by hand; they are what ``run_inference.py`` expects.
 
     python scripts/select_pocket.py --receptor 5SAK_ZRY_protein.pdb \\
                                     --ligand 5SAK_ZRY_ligand.sdf
-
-prints a ``residues:`` block (plus ``ions:`` when free metal ions sit within
-the cutoff) to paste into a run_inference YAML, or ``--residues-cli`` prints
-the ``--residues A:35 A:37 ...`` form for single-system mode.
 """
 
 import argparse
 from pathlib import Path
 
-import gemmi
 import numpy as np
 import yaml
 from rdkit import Chem
 
-from equiflex.prep.parse import extract_ligand_data, get_pocket_residues, parse_structure
+from equiflex.prep.parse import (
+    extract_ligand_data,
+    get_pocket_residues,
+    parse_structure,
+    read_structure_sanitised,
+    resolve_structure_altlocs,
+)
 
 # Charges assigned to standalone metal ions found near the ligand.
-METAL_CHARGE = {'NA': 1, 'K': 1, 'MG': 2, 'CA': 2, 'MN': 2, 'FE': 2, 'CO': 2,
-                'NI': 2, 'CU': 2, 'ZN': 2, 'CD': 2, 'HG': 2, 'MO': 0, 'W': 0}
+METAL_CHARGE = {
+    'LI': 1, 'NA': 1, 'K': 1, 'RB': 1, 'CS': 1,
+    'MG': 2, 'CA': 2, 'SR': 2, 'BA': 2,
+    'MN': 2, 'FE': 2, 'CO': 2, 'NI': 2, 'CU': 2, 'ZN': 2, 'CD': 2, 'HG': 2,
+    'MO': 0, 'W': 0,
+}
 
 
 def pocket_residues(receptor: Path, ligand: Path, cutoff: float):
@@ -55,18 +58,12 @@ def pocket_residues(receptor: Path, ligand: Path, cutoff: float):
     return residues
 
 
-def pocket_ions(receptor: Path, ligand: Path, cutoff: float):
-    """SMILES of standalone metal ions within *cutoff* A of the ligand.
-
-    Only single-atom residues count: a metal inside a cofactor such as HEM is
-    part of that cofactor, not a free ion the model should sample.
-    """
-    mol = Chem.MolFromMolFile(str(ligand))
-    if mol is None:
-        return []
-    coords = mol.GetConformer().GetPositions()
-    structure = gemmi.read_structure(str(receptor))
+def detect_pocket_ions_from_coords(receptor: Path, ref_coords: np.ndarray, cutoff: float):
+    """SMILES of standalone metal ions within *cutoff* A of *ref_coords*."""
+    structure = read_structure_sanitised(receptor)
     structure.remove_waters()
+    structure.remove_hydrogens()
+    resolve_structure_altlocs(structure)
     ions = []
     for chain in structure[0]:
         for residue in chain:
@@ -76,8 +73,8 @@ def pocket_ions(receptor: Path, ligand: Path, cutoff: float):
             element = atoms[0].element.name.upper()
             if element not in METAL_CHARGE:
                 continue
-            pos = np.array([[atoms[0].pos.x, atoms[0].pos.y, atoms[0].pos.z]])
-            if np.linalg.norm(coords - pos, axis=1).min() >= cutoff:
+            pos = np.array([[atoms[0].pos.x, atoms[0].pos.y, atoms[0].pos.z]], dtype=np.float32)
+            if np.linalg.norm(ref_coords - pos, axis=1).min() >= cutoff:
                 continue
             charge = METAL_CHARGE[element]
             smiles = f'[{element.capitalize()}+{charge}]' if charge > 0 else f'[{element.capitalize()}]'
@@ -87,9 +84,20 @@ def pocket_ions(receptor: Path, ligand: Path, cutoff: float):
     return ions
 
 
+def pocket_ions(receptor: Path, ligand: Path, cutoff: float):
+    """SMILES of standalone metal ions within *cutoff* A of *ligand*."""
+    mol = Chem.MolFromMolFile(str(ligand))
+    if mol is None:
+        return []
+    coords = mol.GetConformer().GetPositions().astype(np.float32)
+    return detect_pocket_ions_from_coords(receptor, coords, cutoff)
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument('--receptor', type=Path, required=True, help='.pdb / .ent / .cif / .mmcif')
     ap.add_argument('--ligand', type=Path, required=True, help='reference ligand SDF')
     ap.add_argument('--cutoff', type=float, default=5.0,
@@ -108,13 +116,30 @@ def main():
             print('--ions ' + ' '.join(f'"{s}"' for s in ions))
         return
 
-    spec = {'protein': {'path': str(args.receptor), 'residues': residues},
-            'ligand': {'smiles': Chem.MolToSmiles(Chem.MolFromMolFile(str(args.ligand))),
-                       'reference_sdf': str(args.ligand)}}
+    mol = Chem.MolFromMolFile(str(args.ligand))
+    if mol is None:
+        raise RuntimeError(f'failed to parse ligand {args.ligand}')
+    if mol.GetNumConformers() > 0:
+        Chem.AssignStereochemistryFrom3D(mol)
+
+    spec = {
+        'protein': {'path': str(args.receptor), 'residues': residues},
+        'ligand': {
+            'smiles': Chem.MolToSmiles(mol, canonical=True),
+            'reference_sdf': str(args.ligand),
+        },
+    }
     if ions:
         spec['ligand']['ions'] = ions
-    print(yaml.safe_dump({args.receptor.stem.removesuffix('_protein'): spec},
-                         sort_keys=False, default_flow_style=None, width=120), end='')
+    print(
+        yaml.safe_dump(
+            {args.receptor.stem.removesuffix('_protein'): spec},
+            sort_keys=False,
+            default_flow_style=None,
+            width=120,
+        ),
+        end='',
+    )
     print(f'# pocket_provenance: cutoff={args.cutoff} selector=equiflex.prep.parse.get_pocket_residues')
 
 

@@ -1,147 +1,477 @@
-'''
-Inference data processing for Flex model.
+"""Inference data preparation, validation, and loading for EquiFlex (v10).
 
-Processes input PDB/CIF + reference ligand SDF + target SMILES into model-ready tensors.
-Reference ligand defines the pocket location; target SMILES is the molecule to dock.
+Provides the unified inference featurization and loading API consumed by
+``scripts/run_inference.py``, ``scripts/run_hts.py``, and programmatic callers.
+"""
 
-Usage:
-    processor = InferenceProcessor(device='cuda')
-    batch = processor.process(
-        protein_path='protein.cif',
-        ref_ligand_path='reference.sdf',
-        target_smiles=['CCO', 'c1ccccc1'],
-    )
-    # batch is ready for model.forward()
-'''
+from __future__ import annotations
 
+import json
 import os
+import random
+import string
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Union
+
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-from pathlib import Path
-from typing import Dict, List, Optional, Union
-import torch
 import numpy as np
-import string
-import random
-
+import torch
+from joblib import dump
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
+from equiflex.prep.featurize import ESM3Extractor, UniMolExtractor
 from equiflex.prep.parse import (
-    parse_structure,
-    extract_ligand_data,
+    compute_mol_context,
     extract_atom_data,
-    extract_bond_data,
-    extract_coordinates,
+    extract_ligand_data,
     get_pocket_residues,
     overwrite_coords_on_reference_data,
+    parse_structure,
 )
-from equiflex.prep.featurize import (
-    featurize_atoms,
-    featurize_bonds,
-    ESM3Extractor,
-    UniMolExtractor,
+from equiflex.prep.process import process_ligands, process_pocket_residues
+from equiflex.prep.reference import generate_ligand_reference_data
+from equiflex.prep.validation import (
+    save_unimol_cache,
+    validate_cached_unimol,
+    validate_unimol_shape,
 )
-from equiflex.prep.const import PROTEIN_BACKBONE_ATOM_NAMES
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 
+_REQUIRED_SYSTEM_FILES = (
+    'ligands.pkl',
+    'ligand_features.pt',
+    'pocket_features.pt',
+    'esm3_embeddings.pt',
+    'unimol_embeddings.pt',
+)
+_REQUIRED_FEATURE_KEYS = {
+    'ligand_features.pt': ('constraint_matrix', 'sp2_torsion_indices', 'chiral_atom_indices'),
+    'pocket_features.pt': ('constraint_matrix', 'sp2_torsion_indices', 'cb_mask', 'missing_mask'),
+}
+
 
 def generate_run_id(prefix: str = 'run') -> str:
-    '''Generate a random run ID like run_abc123.'''
     chars = string.ascii_lowercase + string.digits
     suffix = ''.join(random.choices(chars, k=6))
     return f'{prefix}_{suffix}'
 
 
 def get_default_output_dir(run_id: Optional[str] = None) -> Path:
-    '''Get default output directory under inference/.tmp/{run_id}.'''
     if run_id is None:
         run_id = generate_run_id()
     return SCRIPT_DIR / '.tmp' / run_id
 
 
-def extract_ligand_from_smiles(smiles: str, lig_idx: int = 0) -> Optional[Dict]:
-    '''
-    Create ligand data from SMILES string.
-    Generates 3D conformer using RDKit.
+def parse_residues_spec(raw_residues) -> Dict[str, Set[int]]:
+    """Convert YAML ``residues`` into ``{chain_id: {resnum, ...}}``."""
+    if isinstance(raw_residues, dict):
+        out: Dict[str, Set[int]] = {}
+        for chain_id, nums in raw_residues.items():
+            if not isinstance(nums, (list, tuple, set)):
+                raise ValueError(
+                    f"residues[{chain_id!r}] must be a list of integers, got {type(nums)}"
+                )
+            out[str(chain_id)] = {int(n) for n in nums}
+        return out
 
-    Args:
-        smiles: SMILES string
-        lig_idx: Ligand index for naming
+    if isinstance(raw_residues, list):
+        chain_residues: Dict[str, Set[int]] = {}
+        for entry in raw_residues:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(
+                    f"Each residue entry must be [chain, resnum], got: {entry}"
+                )
+            chain_id, resnum = str(entry[0]), int(entry[1])
+            chain_residues.setdefault(chain_id, set()).add(resnum)
+        return chain_residues
 
-    Returns:
-        Ligand data dictionary compatible with pipeline
-    '''
+    raise ValueError(
+        f"protein.residues must be a dict chain -> [resnums] or a list of pairs, "
+        f"got {type(raw_residues)}"
+    )
+
+
+def select_pocket_by_residues(
+    protein_data: Dict,
+    chain_residues: Dict[str, Set[int]],
+):
+    """Select pocket residues from a parsed structure by ``{chain_id: {resnum, ...}}``."""
+    pocket_data: Dict[str, list] = {}
+    sequence_data: Dict[str, str] = {}
+
+    for chain_id, chain_data in protein_data.items():
+        if chain_id not in chain_residues:
+            for res_key, res_data in chain_data.items():
+                if res_key[0] is None and res_key[1] == 'sequence':
+                    sequence_data[chain_id] = res_data
+            continue
+
+        target_resnums = chain_residues[chain_id]
+        per_chain: list = []
+
+        for res_key, res_data in chain_data.items():
+            if res_key[0] is None:
+                if res_key[1] == 'sequence':
+                    sequence_data[chain_id] = res_data
+                continue
+
+            resnum = res_data.get('resnum', res_key[0])
+            try:
+                rn = int(resnum)
+            except (ValueError, TypeError):
+                continue
+
+            if rn in target_resnums:
+                per_chain.append(res_data)
+
+        if per_chain:
+            pocket_data[chain_id] = per_chain
+
+    return pocket_data, sequence_data
+
+
+def build_ligand_from_smiles(smiles: str, chain: str = 'L') -> Dict:
+    """Build a full ligand data dict (atoms, bonds, ref conformer, bounds, chirality) from SMILES."""
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        print(f"Failed to parse SMILES: {smiles}")
-        return None
+        raise ValueError(f"Failed to parse SMILES: {smiles}")
+    canonical_smiles = Chem.MolToSmiles(mol, canonical=True)
+    mol_can = Chem.MolFromSmiles(canonical_smiles) or mol
 
-    mol = Chem.AddHs(mol)
-    result = AllChem.EmbedMolecule(mol, AllChem.ETKDGv3())
-    if result == -1:
-        # Try with random coordinates if ETKDG fails
-        result = AllChem.EmbedMolecule(mol, useRandomCoords=True)
-        if result == -1:
-            print(f"Failed to generate 3D conformer for: {smiles}")
-            return None
-
-    AllChem.MMFFOptimizeMolecule(mol)
-
-    # Remove hydrogens for consistency with training data
-    mol = Chem.RemoveHs(mol)
-
-    # Extract atom data with canonical naming
-    canonical_ranks = AllChem.CanonicalRankAtoms(mol)
-    atoms = []
-    for atom in mol.GetAtoms():
-        name = f"{atom.GetSymbol().upper()}{canonical_ranks[atom.GetIdx()]+1}"
-        atom_data = extract_atom_data(atom, name)
-        atoms.append(atom_data)
-
-    bonds = [extract_bond_data(bond) for bond in mol.GetBonds()]
-
-    coords = extract_coordinates(mol)
+    ref = generate_ligand_reference_data(mol_can)
+    if ref is None:
+        raise ValueError(f"Failed to generate ligand data from SMILES: {smiles}")
 
     return {
-        'chain': f'L{lig_idx}',
-        'smiles': Chem.MolToSmiles(mol, canonical=True),
-        'atoms': atoms,
-        'bonds': bonds,
-        'coords': coords,
+        'chain': chain,
+        'smiles': canonical_smiles,
+        'atoms': ref['atoms'],
+        'bonds': ref['bonds'],
+        'coords': ref['ref_coords'].copy(),
+        'ref_coords': ref['ref_coords'],
+        'constraint_matrix': ref['constraint_matrix'],
+        'sp2_torsion_indices': ref['sp2_torsion_indices'],
+        'chiral_atom_indices': ref['chiral_atom_indices'],
+        'mapping': ref['mapping'],
     }
 
 
-class InferenceProcessor:
-    '''
-    Processes protein-ligand complex data for inference.
+def build_ion_ligand(ion_smiles: str) -> Dict:
+    """Build a separate ligand entity for a monoatomic or polyatomic ion from SMILES."""
+    mol = Chem.MolFromSmiles(ion_smiles)
+    if mol is None:
+        raise ValueError(f"Failed to parse ion SMILES: {ion_smiles}")
+    canonical_smiles = Chem.MolToSmiles(mol, canonical=True)
+    mol = Chem.MolFromSmiles(canonical_smiles) or mol
+    n = mol.GetNumAtoms()
+    el = mol.GetAtomWithIdx(0).GetSymbol().upper()
 
-    Handles:
-    1. Parsing protein (CIF) and reference ligand (SDF) files
-    2. Extracting pocket residues using reference ligand location
-    3. Generating 3D conformers for target SMILES
-    4. Featurizing atoms and bonds
-    5. Extracting ESM3 and UniMol embeddings
-    6. Building model-ready batch tensors
-    '''
+    if n > 1:
+        ref = generate_ligand_reference_data(mol)
+        if ref is not None:
+            return {
+                'chain': el,
+                'smiles': canonical_smiles,
+                'atoms': ref['atoms'],
+                'bonds': ref['bonds'],
+                'coords': ref['ref_coords'].copy(),
+                'ref_coords': ref['ref_coords'],
+                'mapping': ref['mapping'],
+                'sp2_torsion_indices': ref['sp2_torsion_indices'],
+                'chiral_atom_indices': ref['chiral_atom_indices'],
+                'constraint_matrix': ref['constraint_matrix'],
+            }
+
+    canonical_ranks = AllChem.CanonicalRankAtoms(mol)
+    mapping = {i: str(canonical_ranks[i] + 1) for i in range(n)}
+    ctx = compute_mol_context(mol)
+    atoms = [
+        extract_atom_data(a, f'{a.GetSymbol().upper()}{mapping[a.GetIdx()]}', mol_ctx=ctx)
+        for a in mol.GetAtoms()
+    ]
+    z = np.zeros((n, 3), dtype=np.float32)
+    return {
+        'chain': el,
+        'smiles': canonical_smiles,
+        'atoms': atoms,
+        'bonds': [],
+        'coords': z.copy(),
+        'ref_coords': z.copy(),
+        'mapping': mapping,
+        'sp2_torsion_indices': np.empty((0, 4), dtype=np.int32),
+        'chiral_atom_indices': np.empty((0, 5), dtype=np.int64),
+        'constraint_matrix': np.zeros((n, n), dtype=np.float32),
+    }
+
+
+def assemble_system_data(
+    ligand_feats: Dict,
+    pocket_feats: Dict,
+    esm_emb: torch.Tensor,
+    unimol_emb: torch.Tensor,
+) -> Dict[str, torch.Tensor]:
+    """Build the unbatched ``FlowMatchingSampler`` input dict from in-memory feature dicts."""
+    validate_unimol_shape(ligand_feats, unimol_emb, 'in-memory inference input')
+    rec_coords = pocket_feats['coords']
+    lig_coords = ligand_feats['coords']
+
+    rec_backbone_mask = torch.as_tensor(pocket_feats['backbone_mask'], dtype=torch.float32)
+    rec_cb_mask = torch.as_tensor(pocket_feats['cb_mask'], dtype=torch.float32)
+    rec_missing_mask = torch.as_tensor(pocket_feats['missing_mask'], dtype=torch.bool)
+    backbone_atom_indices = pocket_feats['backbone_atom_indices']
+
+    valid_backbone_mask = rec_backbone_mask * (~rec_missing_mask).float()
+    if valid_backbone_mask.sum() > 0:
+        backbone_com = (
+            (rec_coords * valid_backbone_mask.unsqueeze(-1)).sum(0)
+            / valid_backbone_mask.sum()
+        )
+    else:
+        obs_mask = (~rec_missing_mask).float()
+        backbone_com = (
+            (rec_coords * obs_mask.unsqueeze(-1)).sum(0) / obs_mask.sum()
+            if obs_mask.sum() > 0
+            else rec_coords.mean(0)
+        )
+
+    rec_coords_centered = rec_coords - backbone_com
+    lig_coords_centered = lig_coords - backbone_com
+
+    def _load_constraint(feats: Dict, label: str) -> torch.Tensor:
+        cm = feats.get('constraint_matrix')
+        if cm is None:
+            raise KeyError(
+                f"{label}_features.pt has no 'constraint_matrix' — re-run featurisation."
+            )
+        cm_t = torch.as_tensor(cm, dtype=torch.float32)
+        return cm_t.unsqueeze(-1) if cm_t.ndim == 2 else cm_t
+
+    def _load_indices(feats: Dict, key: str, label: str):
+        if key not in feats:
+            raise KeyError(
+                f"{label}_features.pt has no '{key}' — re-run with --force-prepare."
+            )
+        return feats[key]
+
+    N_rec = int(rec_coords.shape[0])
+    N_lig = int(lig_coords.shape[0])
+
+    return {
+        'rec_atom_feats': pocket_feats['atom_features'],
+        'rec_atom_coords': rec_coords_centered,
+        'rec_atom_ref_coords': pocket_feats['ref_coords'],
+        'rec_bond_feats': pocket_feats['bond_features'],
+        'rec_uid_vec': pocket_feats['residue_uid_vec'],
+        'rec_backbone_mask': rec_backbone_mask,
+        'rec_cb_mask': rec_cb_mask,
+        'rec_missing_mask': rec_missing_mask,
+        'rec_backbone_atom_indices': backbone_atom_indices,
+        'rec_constraint_matrix': _load_constraint(pocket_feats, 'pocket'),
+        'rec_sp2_torsion_indices': _load_indices(pocket_feats, 'sp2_torsion_indices', 'pocket'),
+        'esm_embeddings': esm_emb,
+        'lig_atom_feats': ligand_feats['atom_features'],
+        'lig_atom_coords': lig_coords_centered,
+        'lig_atom_ref_coords': ligand_feats['ref_coords'],
+        'lig_bond_feats': ligand_feats['bond_features'],
+        'lig_uid_vec': ligand_feats['ligand_uid_vec'],
+        'lig_constraint_matrix': _load_constraint(ligand_feats, 'ligand'),
+        'lig_sp2_torsion_indices': _load_indices(ligand_feats, 'sp2_torsion_indices', 'ligand'),
+        'lig_chiral_indices': _load_indices(ligand_feats, 'chiral_atom_indices', 'ligand'),
+        'unimol_embeddings': unimol_emb,
+        '_backbone_com': backbone_com,
+        '_n_rec': N_rec,
+        '_n_lig': N_lig,
+        '_n_rec_tokens': int(esm_emb.shape[0]),
+    }
+
+
+def load_system_data(system_dir: Union[str, Path]) -> Dict[str, torch.Tensor]:
+    """Load featurized ``system_data/`` directory into the unbatched sampler dict."""
+    system_dir = Path(system_dir)
+    ligand_feats = torch.load(system_dir / 'ligand_features.pt', map_location='cpu', weights_only=False)
+    pocket_feats = torch.load(system_dir / 'pocket_features.pt', map_location='cpu', weights_only=False)
+    esm_emb = torch.load(system_dir / 'esm3_embeddings.pt', map_location='cpu', weights_only=False)
+    unimol_emb = torch.load(system_dir / 'unimol_embeddings.pt', map_location='cpu', weights_only=False)
+    validate_cached_unimol(system_dir, ligand_feats, unimol_emb)
+    return assemble_system_data(
+        ligand_feats=ligand_feats,
+        pocket_feats=pocket_feats,
+        esm_emb=esm_emb,
+        unimol_emb=unimol_emb,
+    )
+
+
+def _normalize_input_signature(
+    receptor_path: Path,
+    chain_residues: Dict[str, Set[int]],
+    smiles: str,
+    ions: Optional[List[str]] = None,
+) -> Dict:
+    mol = Chem.MolFromSmiles(smiles)
+    can_smi = Chem.MolToSmiles(mol, canonical=True) if mol is not None else smiles
+    can_ions = []
+    for ion in (ions or []):
+        im = Chem.MolFromSmiles(ion)
+        can_ions.append(Chem.MolToSmiles(im, canonical=True) if im is not None else str(ion))
+    return {
+        'receptor_name': Path(receptor_path).name,
+        'residues': {str(c): sorted(int(r) for r in rs) for c, rs in sorted(chain_residues.items())},
+        'smiles': can_smi,
+        'ions': can_ions,
+    }
+
+
+def system_data_is_current(
+    sys_dir: Union[str, Path],
+    expected_inputs: Optional[Dict] = None,
+) -> Optional[str]:
+    """Return ``None`` if *sys_dir* holds a valid, up-to-date featurisation, else the reason."""
+    sys_dir = Path(sys_dir)
+    for fname in _REQUIRED_SYSTEM_FILES:
+        if not (sys_dir / fname).exists():
+            return f'missing {fname}'
+
+    loaded = {}
+    for fname, keys in _REQUIRED_FEATURE_KEYS.items():
+        try:
+            feats = torch.load(sys_dir / fname, map_location='cpu', weights_only=False)
+        except Exception as exc:
+            return f'{fname} unreadable ({exc})'
+        absent = [k for k in keys if k not in feats]
+        if absent:
+            return f'{fname} predates {"/".join(absent)}'
+        loaded[fname] = feats
+
+    try:
+        esm_emb = torch.load(sys_dir / 'esm3_embeddings.pt', map_location='cpu', weights_only=False)
+        if esm_emb.shape[0] != len(loaded['pocket_features.pt']['residue_keys']):
+            return 'esm3_embeddings residue count mismatch'
+        unimol_emb = torch.load(sys_dir / 'unimol_embeddings.pt', map_location='cpu', weights_only=False)
+        validate_cached_unimol(sys_dir, loaded['ligand_features.pt'], unimol_emb)
+    except Exception as exc:
+        return str(exc)
+
+    meta_path = sys_dir / 'system_inputs.json'
+    if expected_inputs is not None and meta_path.exists():
+        try:
+            recorded = json.loads(meta_path.read_text())
+            if recorded != expected_inputs:
+                return 'inputs changed since featurisation'
+        except Exception as exc:
+            return f'system_inputs.json unreadable ({exc})'
+
+    return None
+
+
+def prepare_system(
+    receptor_path: Union[str, Path],
+    chain_residues: Dict[str, Set[int]],
+    smiles: str,
+    system_dir: Union[str, Path],
+    device: str = 'cuda',
+    esm_extractor: Optional[ESM3Extractor] = None,
+    unimol_extractor: Optional[UniMolExtractor] = None,
+    ions: Optional[List[str]] = None,
+) -> None:
+    """Full inference preparation pipeline: parse -> pocket selection -> featurize -> embed."""
+    receptor_path = Path(receptor_path)
+    system_dir = Path(system_dir)
+    system_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"  Parsing receptor: {receptor_path}")
+    protein_data = parse_structure(receptor_path)
+    if not protein_data:
+        raise RuntimeError(f"Failed to parse receptor: {receptor_path}")
+
+    pocket_data, sequence_data = select_pocket_by_residues(protein_data, chain_residues)
+    if not pocket_data or all(len(v) == 0 for v in pocket_data.values()):
+        req = {c: sorted(rs) for c, rs in chain_residues.items()}
+        raise RuntimeError(
+            f"No residues matched. Requested: {req}. "
+            f"Available chains: {[c for c in protein_data if not isinstance(c, tuple)]}"
+        )
+    total_res = sum(len(v) for v in pocket_data.values())
+    print(f"  Pocket: {total_res} residues from chain(s) {list(pocket_data.keys())}")
+
+    pocket_residues = overwrite_coords_on_reference_data(pocket_data)
+
+    ligand_data = build_ligand_from_smiles(smiles)
+    ligands = [ligand_data]
+    print(f"  Ligand: {len(ligand_data['atoms'])} heavy atoms")
+
+    for ion_smiles in (ions or []):
+        ligands.append(build_ion_ligand(ion_smiles))
+    if ions:
+        print(f"  Ions: {len(ions)} ({', '.join(ions)})")
+
+    dump(ligands, system_dir / 'ligands.pkl')
+    dump(pocket_residues, system_dir / 'pocket_residues.pkl')
+    dump(sequence_data, system_dir / 'sequence_data.pkl')
+
+    ligand_features = process_ligands(ligands)
+    pocket_features = process_pocket_residues(pocket_residues)
+    if pocket_features is None:
+        raise RuntimeError("Failed to featurize pocket residues")
+    torch.save(ligand_features, system_dir / 'ligand_features.pt')
+    torch.save(pocket_features, system_dir / 'pocket_features.pt')
+
+    own_esm = esm_extractor is None
+    if own_esm:
+        esm_extractor = ESM3Extractor(device=device)
+    pocket_embeddings = esm_extractor.extract_pocket_embeddings(
+        sequence_data, pocket_residues, system_dir=system_dir,
+    )
+    residue_keys = pocket_features['residue_keys']
+    emb_list = [
+        pocket_embeddings.get((cid, rn, eid), torch.zeros(1536))
+        for cid, _, rn, eid in residue_keys
+    ]
+    torch.save(torch.stack(emb_list), system_dir / 'esm3_embeddings.pt')
+    if own_esm:
+        del esm_extractor
+
+    own_unimol = unimol_extractor is None
+    if own_unimol:
+        unimol_extractor = UniMolExtractor(
+            model_size='1.1B',
+            use_cuda=not str(device).startswith('cpu'),
+        )
+    embeddings = unimol_extractor.extract_batch(
+        [lig['smiles'] for lig in ligands],
+        [lig['atoms'] for lig in ligands],
+    )
+    n_atoms_per_lig = ligand_features['n_atoms_per_ligand']
+    all_emb = [
+        emb if emb is not None else torch.zeros(n_atoms_per_lig[i], 1536)
+        for i, emb in enumerate(embeddings)
+    ]
+    save_unimol_cache(system_dir, ligand_features, ligands, torch.cat(all_emb))
+    if own_unimol:
+        del unimol_extractor
+
+    sig = _normalize_input_signature(receptor_path, chain_residues, smiles, ions)
+    (system_dir / 'system_inputs.json').write_text(json.dumps(sig, indent=2))
+
+
+class InferenceProcessor:
+    """Programmatic v10 complex processor (reference ligand SDF + target SMILES -> sampler dict)."""
 
     def __init__(
         self,
         device: str = 'cuda',
         esm_model: str = 'esm3_sm_open_v1',
         unimol_size: str = '1.1B',
-        pocket_distance: float = 4.0,
-        lazy_load_models: bool = True,
+        pocket_distance: float = 5.0,
     ):
         self.device = device
         self.esm_model = esm_model
         self.unimol_size = unimol_size
         self.pocket_distance = pocket_distance
-        self.lazy_load_models = lazy_load_models
-
-        self._esm3_extractor = None
-        self._unimol_extractor = None
+        self._esm3_extractor: Optional[ESM3Extractor] = None
+        self._unimol_extractor: Optional[UniMolExtractor] = None
 
     @property
     def esm3_extractor(self) -> ESM3Extractor:
@@ -152,7 +482,10 @@ class InferenceProcessor:
     @property
     def unimol_extractor(self) -> UniMolExtractor:
         if self._unimol_extractor is None:
-            self._unimol_extractor = UniMolExtractor(model_size=self.unimol_size)
+            self._unimol_extractor = UniMolExtractor(
+                model_size=self.unimol_size,
+                use_cuda=not str(self.device).startswith('cpu'),
+            )
         return self._unimol_extractor
 
     def process(
@@ -160,323 +493,54 @@ class InferenceProcessor:
         protein_path: Union[str, Path],
         ref_ligand_path: Union[str, Path],
         target_smiles: Union[str, List[str]],
+        ions: Optional[List[str]] = None,
     ) -> Dict[str, torch.Tensor]:
-        '''
-        Process protein-ligand complex for inference.
-
-        Args:
-            protein_path: Path to protein CIF/PDB file
-            ref_ligand_path: Path to reference ligand SDF (defines pocket location)
-            target_smiles: SMILES string(s) for target ligand(s) to dock
-
-        Returns:
-            Dictionary of tensors (unbatched) ready for batching in inference loop
-        '''
         protein_path = Path(protein_path)
         ref_ligand_path = Path(ref_ligand_path)
-        if isinstance(target_smiles, str):
-            target_smiles = [target_smiles]
+        smiles_list = [target_smiles] if isinstance(target_smiles, str) else list(target_smiles)
+        if not smiles_list:
+            raise ValueError("No target SMILES provided")
 
         protein_data = parse_structure(protein_path)
-        
-        # Parse reference ligand to define pocket
         ref_ligand_data = extract_ligand_data(ref_ligand_path)
         if ref_ligand_data is None:
             raise ValueError(f"Failed to parse reference ligand: {ref_ligand_path}")
 
-        pocket_data, sequence_data = get_pocket_residues(protein_data, [ref_ligand_data])
-        
-        print(sequence_data)
-
-        # Overwrite pocket coords on reference templates
+        pocket_data, sequence_data = get_pocket_residues(
+            protein_data, [ref_ligand_data], pocket_cutoff=self.pocket_distance,
+        )
         pocket_residues = overwrite_coords_on_reference_data(pocket_data)
-
-        target_ligand_list = [
-            extract_ligand_from_smiles(smi, idx)
-            for idx, smi in enumerate(target_smiles)
-        ]
-        target_ligand_list = [ld for ld in target_ligand_list if ld is not None]
-
-        if not target_ligand_list:
-            raise ValueError("No valid target ligands found")
-
-        ligand_features = self._process_ligands(target_ligand_list)
-        pocket_features = self._process_pocket(pocket_residues)
-
+        pocket_features = process_pocket_residues(pocket_residues)
         if pocket_features is None:
-            raise ValueError("No pocket residues found")
+            raise ValueError("No pocket residues found within cutoff")
 
-        esm_embeddings = self._extract_esm3(
-            pocket_residues, sequence_data, pocket_features['residue_keys']
+        ligands = [build_ligand_from_smiles(smi, chain=f'L{i}') for i, smi in enumerate(smiles_list)]
+        for ion_smi in (ions or []):
+            ligands.append(build_ion_ligand(ion_smi))
+        ligand_features = process_ligands(ligands)
+
+        pocket_embeddings = self.esm3_extractor.extract_pocket_embeddings(sequence_data, pocket_residues)
+        esm_embeddings = torch.stack([
+            pocket_embeddings.get((cid, rn, eid), torch.zeros(1536))
+            for cid, _, rn, eid in pocket_features['residue_keys']
+        ])
+
+        raw_unimol = self.unimol_extractor.extract_batch(
+            [lig['smiles'] for lig in ligands],
+            [lig['atoms'] for lig in ligands],
         )
-        unimol_embeddings = self._extract_unimol(
-            target_ligand_list, ligand_features['n_atoms_per_ligand']
+        n_per_lig = ligand_features['n_atoms_per_ligand']
+        unimol_embeddings = torch.cat([
+            emb if emb is not None else torch.zeros(n_per_lig[i], 1536)
+            for i, emb in enumerate(raw_unimol)
+        ])
+
+        return assemble_system_data(
+            ligand_feats=ligand_features,
+            pocket_feats=pocket_features,
+            esm_emb=esm_embeddings,
+            unimol_emb=unimol_embeddings,
         )
-
-        # Build output tensors (unbatched)
-        data = self._build_data(
-            ligand_features=ligand_features,
-            pocket_features=pocket_features,
-            esm_embeddings=esm_embeddings,
-            unimol_embeddings=unimol_embeddings,
-        )
-
-        return data
-
-    def _process_ligands(self, ligands: List[Dict]) -> Dict:
-        '''Process ligands into feature tensors.'''
-        all_atom_features = []
-        all_coords = []
-        all_ref_coords = []
-        ligand_uid_vec = []
-        n_atoms_per_ligand = []
-        atom_offset = 0
-        all_bonds_data = []
-
-        for lig_idx, lig_data in enumerate(ligands):
-            atom_feats = []
-            for atom in lig_data['atoms']:
-                feat_dict = featurize_atoms(atom)
-                atom_feats.append(feat_dict['features'])
-            atom_feats = torch.stack(atom_feats, dim=0)
-            all_atom_features.append(atom_feats)
-
-            # Coordinates (ground truth = input coordinates for inference)
-            coords = torch.tensor(lig_data['coords'], dtype=torch.float32)
-            all_coords.append(coords)
-
-            # Reference coordinates (use input coords as reference for inference)
-            n_atoms = len(lig_data['atoms'])
-            all_ref_coords.append(coords.clone())
-
-            ligand_uid_vec.extend([lig_idx] * n_atoms)
-
-            # Bonds with global indices
-            for bond in lig_data['bonds']:
-                feat_dict = featurize_bonds(bond)
-                global_i = feat_dict['begin_atom_idx'] + atom_offset
-                global_j = feat_dict['end_atom_idx'] + atom_offset
-                all_bonds_data.append((global_i, global_j, feat_dict['features']))
-
-            n_atoms_per_ligand.append(n_atoms)
-            atom_offset += n_atoms
-
-        atom_features = torch.cat(all_atom_features, dim=0)
-        coords = torch.cat(all_coords, dim=0)
-        ref_coords = torch.cat(all_ref_coords, dim=0)
-        ligand_uid_vec = torch.tensor(ligand_uid_vec, dtype=torch.long)
-
-        total_atoms = atom_features.shape[0]
-        bond_dim = 26
-        bond_features = torch.zeros(total_atoms, total_atoms, bond_dim)
-        for global_i, global_j, feats in all_bonds_data:
-            bond_features[global_i, global_j] = feats
-            bond_features[global_j, global_i] = feats
-
-        return {
-            'atom_features': atom_features,
-            'bond_features': bond_features,
-            'coords': coords,
-            'ref_coords': ref_coords,
-            'ligand_uid_vec': ligand_uid_vec,
-            'n_atoms_per_ligand': n_atoms_per_ligand,
-        }
-
-    def _process_pocket(self, pocket_residues: Dict) -> Optional[Dict]:
-        '''Process pocket residues into feature tensors.'''
-        all_atom_features = []
-        all_coords = []
-        all_ref_coords = []
-        all_backbone_masks = []
-        residue_uid_vec = []
-        residue_keys = []
-        n_atoms_per_residue = []
-        atom_offset = 0
-        all_bonds_data = []
-        residue_idx = 0
-
-        for chain_id, residues in sorted(pocket_residues.items()):
-            for (resname, resnum, entity_id), res_data in sorted(residues.items(), key=lambda x: x[0][1]):
-                atom_feats = []
-                for atom in res_data['atoms']:
-                    feat_dict = featurize_atoms(atom)
-                    atom_feats.append(feat_dict['features'])
-                atom_feats = torch.stack(atom_feats, dim=0)
-                all_atom_features.append(atom_feats)
-
-                coords = torch.tensor(res_data['coords'], dtype=torch.float32)
-                all_coords.append(coords)
-
-                n_atoms = len(res_data['atoms'])
-                if 'ref_coords' in res_data and res_data['ref_coords'] is not None:
-                    ref_coords = torch.tensor(res_data['ref_coords'], dtype=torch.float32)
-                else:
-                    ref_coords = coords.clone()
-                all_ref_coords.append(ref_coords)
-
-                backbone_mask = torch.tensor(
-                    [1.0 if atom['name'] in PROTEIN_BACKBONE_ATOM_NAMES else 0.0 for atom in res_data['atoms']],
-                    dtype=torch.float32
-                )
-                all_backbone_masks.append(backbone_mask)
-
-                residue_uid_vec.extend([residue_idx] * n_atoms)
-
-                # Bonds with global indices
-                for bond in res_data['bonds']:
-                    feat_dict = featurize_bonds(bond)
-                    global_i = feat_dict['begin_atom_idx'] + atom_offset
-                    global_j = feat_dict['end_atom_idx'] + atom_offset
-                    all_bonds_data.append((global_i, global_j, feat_dict['features']))
-
-                residue_keys.append((chain_id, resname, resnum, entity_id))
-                n_atoms_per_residue.append(n_atoms)
-                atom_offset += n_atoms
-                residue_idx += 1
-
-        if not all_atom_features:
-            return None
-
-        atom_features = torch.cat(all_atom_features, dim=0)
-        coords = torch.cat(all_coords, dim=0)
-        ref_coords = torch.cat(all_ref_coords, dim=0)
-        backbone_mask = torch.cat(all_backbone_masks, dim=0)
-        residue_uid_vec = torch.tensor(residue_uid_vec, dtype=torch.long)
-
-        total_atoms = atom_features.shape[0]
-        bond_dim = 26
-        bond_features = torch.zeros(total_atoms, total_atoms, bond_dim)
-        for global_i, global_j, feats in all_bonds_data:
-            bond_features[global_i, global_j] = feats
-            bond_features[global_j, global_i] = feats
-
-        return {
-            'atom_features': atom_features,
-            'bond_features': bond_features,
-            'coords': coords,
-            'ref_coords': ref_coords,
-            'backbone_mask': backbone_mask,
-            'residue_uid_vec': residue_uid_vec,
-            'residue_keys': residue_keys,
-            'n_atoms_per_residue': n_atoms_per_residue,
-        }
-
-    def _extract_esm3(
-        self,
-        pocket_residues: Dict,
-        sequence_data: Dict[str, str],
-        residue_keys: List,
-    ) -> torch.Tensor:
-        '''Extract ESM3 embeddings for pocket residues.'''
-        pocket_embeddings = self.esm3_extractor.extract_pocket_embeddings(
-            sequence_data, pocket_residues
-        )
-
-        embeddings = []
-        for chain_id, resname, resnum, entity_id in residue_keys:
-            key = (chain_id, resnum, entity_id)
-            if key in pocket_embeddings:
-                embeddings.append(pocket_embeddings[key])
-            else:
-                embeddings.append(torch.zeros(1536))
-
-        return torch.stack(embeddings, dim=0)
-
-    def _extract_unimol(
-        self,
-        ligands: List[Dict],
-        n_atoms_per_ligand: List[int],
-    ) -> torch.Tensor:
-        '''Extract UniMol embeddings for ligands.'''
-        smiles_list = [lig['smiles'] for lig in ligands]
-        atoms_list = [lig['atoms'] for lig in ligands]
-
-        embeddings_list = self.unimol_extractor.extract_batch(smiles_list, atoms_list)
-
-        all_embeddings = []
-        for i, emb in enumerate(embeddings_list):
-            if emb is None:
-                embed_dim = 512
-                all_embeddings.append(torch.zeros(n_atoms_per_ligand[i], embed_dim))
-            else:
-                all_embeddings.append(emb)
-
-        return torch.cat(all_embeddings, dim=0)
-
-    def _build_data(
-        self,
-        ligand_features: Dict,
-        pocket_features: Dict,
-        esm_embeddings: torch.Tensor,
-        unimol_embeddings: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
-        '''Build unbatched tensors for inference. Batching handled in inference loop.'''
-        N_rec = pocket_features['atom_features'].shape[0]
-        N_lig = ligand_features['atom_features'].shape[0]
-        N_rec_tokens = esm_embeddings.shape[0]
-
-        backbone_mask = pocket_features['backbone_mask']
-        rec_coords = pocket_features['coords']
-        missing_mask = pocket_features.get('missing_mask')
-        if missing_mask is None:
-            missing_mask = torch.zeros(N_rec, dtype=torch.bool)
-        elif not isinstance(missing_mask, torch.Tensor):
-            missing_mask = torch.tensor(missing_mask, dtype=torch.bool)
-        else:
-            missing_mask = missing_mask.bool()
-
-        valid_backbone_mask = backbone_mask * (~missing_mask).float()
-        if valid_backbone_mask.sum() > 0:
-            backbone_com = (
-                (rec_coords * valid_backbone_mask.unsqueeze(-1)).sum(dim=0)
-                / valid_backbone_mask.sum()
-            )
-        else:
-            backbone_com = rec_coords.mean(dim=0)
-
-        rec_coords_centered = rec_coords - backbone_com
-        lig_coords_centered = ligand_features['coords'] - backbone_com
-
-        data = {
-            # Receptor - unbatched [N_rec, ...]
-            'rec_atom_feats': pocket_features['atom_features'],  # [N_rec, 124]
-            'rec_atom_coords': rec_coords_centered,  # [N_rec, 3] - centered ground truth
-            'rec_atom_ref_coords': pocket_features['ref_coords'],  # [N_rec, 3] - RDKit conformer (NOT centered, only for distograms)
-            'rec_bond_feats': pocket_features['bond_features'],  # [N_rec, N_rec, 26]
-            'rec_uid_vec': pocket_features['residue_uid_vec'],  # [N_rec]
-            'rec_backbone_mask': backbone_mask,  # [N_rec] - 1 for backbone, 0 for sidechain
-            'rec_missing_mask': missing_mask,  # [N_rec] - True for missing/unknown coordinates
-            'esm_embeddings': esm_embeddings,  # [N_rec_tokens, 1536]
-
-            # Ligand - unbatched [N_lig, ...]
-            'lig_atom_feats': ligand_features['atom_features'],  # [N_lig, 124]
-            'lig_atom_coords': lig_coords_centered,  # [N_lig, 3]
-            'lig_atom_ref_coords': ligand_features['ref_coords'],  # [N_lig, 3]
-            'lig_bond_feats': ligand_features['bond_features'],  # [N_lig, N_lig, 26]
-            'lig_uid_vec': ligand_features['ligand_uid_vec'],  # [N_lig]
-            'unimol_embeddings': unimol_embeddings,  # [N_lig, 1536]
-
-            # Metadata for post-processing and batching
-            '_backbone_com': backbone_com,
-            '_n_rec': N_rec,
-            '_n_lig': N_lig,
-            '_n_rec_tokens': N_rec_tokens,
-        }
-
-        return data
-
-    def to_device(self, batch: Dict[str, torch.Tensor], device: str = None) -> Dict[str, torch.Tensor]:
-        '''Move batch tensors to device.'''
-        if device is None:
-            device = self.device
-
-        result = {}
-        for k, v in batch.items():
-            if isinstance(v, torch.Tensor):
-                result[k] = v.to(device)
-            else:
-                result[k] = v
-        return result
 
 
 def process_single_complex(
@@ -486,76 +550,36 @@ def process_single_complex(
     output_dir: Optional[Union[str, Path]] = None,
     run_id: Optional[str] = None,
     device: str = 'cuda',
+    pocket_cutoff: float = 5.0,
+    ions: Optional[List[str]] = None,
 ) -> Path:
-    '''
-    Process a single complex and save to output directory.
-
-    Args:
-        protein_path: Path to protein CIF file
-        ref_ligand_path: Path to reference ligand SDF (defines pocket)
-        target_smiles: SMILES string(s) for target ligand(s)
-        output_dir: Directory to save processed tensors (default: inference/.tmp/{run_id})
-        run_id: Run identifier (auto-generated if None)
-        device: Device for embedding extraction
-
-    Returns:
-        Path to output directory
-    '''
+    """Prepare a single complex directory in standard ``system_data/`` format."""
     if output_dir is None:
-        output_dir = get_default_output_dir(run_id)
+        out_path = get_default_output_dir(run_id)
     else:
-        output_dir = Path(output_dir)
+        out_path = Path(output_dir)
         if run_id is not None:
-            output_dir = output_dir / run_id
-    if output_dir.exists():
-        print(f"Output directory already exists: {output_dir}")
-        return output_dir
-    else:
-        processor = InferenceProcessor(device=device)
-        data = processor.process(
-            protein_path=protein_path,
-            ref_ligand_path=ref_ligand_path,
-            target_smiles=target_smiles,
-        )
+            out_path = out_path / run_id
 
-        output_dir.mkdir(parents=True, exist_ok=True)
+    protein_data = parse_structure(protein_path)
+    ref_ligand_data = extract_ligand_data(Path(ref_ligand_path))
+    if ref_ligand_data is None:
+        raise ValueError(f"Failed to parse reference ligand: {ref_ligand_path}")
 
-        # Save tensors (excluding metadata keys starting with _)
-        tensors_to_save = {k: v for k, v in data.items() if not k.startswith('_')}
-        torch.save(tensors_to_save, output_dir / 'inference_data.pt')
-
-        metadata = {k: v for k, v in data.items() if k.startswith('_')}
-        if metadata:
-            torch.save(metadata, output_dir / 'metadata.pt')
-
-        return output_dir
-
-
-if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser(description='Process protein-ligand complex for inference')
-    parser.add_argument('--protein', type=str, required=True,
-                        help='Path to protein CIF/PDB file')
-    parser.add_argument('--ref-ligand', type=str, required=True,
-                        help='Path to reference ligand SDF (defines pocket location)')
-    parser.add_argument('--smiles', type=str, nargs='+', required=True,
-                        help='Target SMILES string(s) to dock')
-    parser.add_argument('--output', type=str, default=None,
-                        help='Output directory (default: inference/.tmp/{run_id})')
-    parser.add_argument('--run-id', type=str, default=None,
-                        help='Run identifier (auto-generated if not provided)')
-    parser.add_argument('--device', type=str, default='cuda',
-                        help='Device for embedding extraction')
-
-    args = parser.parse_args()
-
-    output_path = process_single_complex(
-        protein_path=args.protein,
-        ref_ligand_path=args.ref_ligand,
-        target_smiles=args.smiles,
-        output_dir=args.output,
-        run_id=args.run_id,
-        device=args.device,
+    pocket_data, _ = get_pocket_residues(
+        protein_data, [ref_ligand_data], pocket_cutoff=pocket_cutoff,
     )
-    print(f"Processed data saved to: {output_path}")
+    chain_residues = {
+        c: {int(r['resnum']) for r in rs}
+        for c, rs in pocket_data.items() if rs
+    }
+    primary_smiles = target_smiles if isinstance(target_smiles, str) else target_smiles[0]
+    prepare_system(
+        receptor_path=Path(protein_path),
+        chain_residues=chain_residues,
+        smiles=primary_smiles,
+        system_dir=out_path,
+        device=device,
+        ions=ions,
+    )
+    return out_path

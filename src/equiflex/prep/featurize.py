@@ -283,7 +283,7 @@ class UniMolExtractor:
             'model_name': 'unimolv2',
             'model_size': model_size,
         }
-        self.model = UniMolRepr(use_gpu=True, use_cuda=use_cuda, batch_size=batch_size, **params)
+        self.model = UniMolRepr(use_gpu=use_cuda, use_cuda=use_cuda, batch_size=batch_size, **params)
 
     def get_unimol_atom_names(self, smiles: str) -> Optional[List[str]]:
         '''

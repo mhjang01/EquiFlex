@@ -13,7 +13,7 @@ from .config import (
     load_config,
     get_default_config,
 )
-from .trainer import FlexTrainer, EMACallback, get_trainer
+from .trainer import FlexTrainer, EMACallback
 
 __all__ = [
     'FlexModel',
@@ -31,5 +31,4 @@ __all__ = [
     'get_default_config',
     'FlexTrainer',
     'EMACallback',
-    'get_trainer',
 ]

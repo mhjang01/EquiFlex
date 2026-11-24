@@ -1,96 +1,179 @@
-from pathlib import Path
-from .const import *
-import gemmi
-import numpy as np
-from rdkit import Chem
-from rdkit.Chem import AllChem, ChemicalFeatures, rdFingerprintGenerator, rdCIPLabeler
-from rdkit import RDConfig
-from typing import Union, List, Dict, Tuple, Optional
-import pandas as pd
+import logging
 import os
 import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
+
+import gemmi
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDConfig
+from rdkit.Chem import AllChem, ChemicalFeatures, rdCIPLabeler, rdFingerprintGenerator
+
+from .const import *
+
+logger = logging.getLogger(__name__)
+
+# Bundled amino-acid reference SDF/NPZ directory inside the package.
+REFS_DIR = Path(__file__).resolve().parent / '.refs'
+_AA_REF_CACHE: Dict[str, Dict] = {}
+
+def _opt_int(val, default: Optional[int] = None) -> Optional[int]:
+    if pd.isna(val):
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def _opt_float(val) -> Optional[float]:
+    if pd.isna(val):
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+# Pre-indexed periodic table by atomic number for O(1) lookup.
+_PT_BY_Z: Dict[int, Tuple[int, Optional[int], Optional[float]]] = {
+    int(_row.atomic_number): (
+        _opt_int(_row.group, default=19),
+        _opt_int(_row.period, default=None),
+        _opt_float(_row.pauling_en),
+    )
+    for _row in PERIODIC_TABLE.itertuples(index=False)
+}
 
 # Pharmacophore feature factory (donor / acceptor / hydrophobe atom typing).
 _FDEF_PATH = os.path.join(RDConfig.RDDataDir, 'BaseFeatures.fdef')
 _FEATURE_FACTORY = ChemicalFeatures.BuildFeatureFactory(_FDEF_PATH)
 
+
+def get_refs_cache_dir() -> Path:
+    """Return a writable directory for generated ``.npz`` AA reference files."""
+    override = os.environ.get('EQUIFLEX_REFS_CACHE')
+    if override:
+        p = Path(override)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    if os.access(REFS_DIR, os.W_OK):
+        return REFS_DIR
+    fallback = Path('/tmp/equiflex_refs')
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 ### General ###
 
+
 def sanitize_sequence(sequence: str) -> str:
-    '''
-    Sanitize protein sequence by replacing non-standard tokens with 'X'.
-
-    Handles:
-    - Parenthesis-enclosed tokens like (UNK), (ACE), (NH2), (MSE), etc.
-    - Any remaining non-standard single characters
-
-    Args:
-        sequence: Raw sequence string from CIF file
-
-    Returns:
-        Sanitized sequence with only standard amino acid codes and 'X'
-    '''
-    # Replace all parenthesis-enclosed tokens with 'X'
+    """Sanitize protein sequence by replacing non-standard tokens with 'X'."""
     sanitized = re.sub(r'\([^)]+\)', 'X', sequence)
-
-    # Replace any remaining non-standard characters with 'X'
-    # Standard amino acids: A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y
     standard_aa = set('ACDEFGHIKLMNPQRSTVWY')
     result = []
     for char in sanitized:
-        if char.upper() in standard_aa:
-            result.append(char.upper())
-        elif char in '\n\r\t ':  # Skip whitespace
+        cu = char.upper()
+        if cu in standard_aa:
+            result.append(cu)
+        elif char in '\n\r\t ':
             continue
         else:
             result.append('X')
-
     return ''.join(result)
+
+
+def read_structure_sanitised(path: Union[str, Path]) -> gemmi.Structure:
+    """``gemmi.read_structure`` with numeric PDB segID values (cols 67-76) stripped.
+
+    Some prepared PDB receptors (e.g. DEKOIS2.0) store per-atom partial charges
+    such as ``.346`` in columns 67-76 (PDB segment ID). Gemmi folds segment ID
+    into residue identity, shattering each residue into single-atom fragments.
+    Blank numeric values in columns 67-76 before parsing while leaving genuine
+    alphanumeric segment IDs untouched.
+    """
+    path = Path(path)
+    if path.suffix.lower() not in ('.pdb', '.ent'):
+        return gemmi.read_structure(str(path))
+
+    text = path.read_text()
+    lines = text.splitlines(keepends=True)
+    n_fixed = 0
+    for i, line in enumerate(lines):
+        if not line.startswith(('ATOM  ', 'HETATM')) or len(line) < 76:
+            continue
+        seg = line[66:76]
+        if seg.strip() and '.' in seg:
+            lines[i] = line[:66] + ' ' * 10 + line[76:]
+            n_fixed += 1
+    if not n_fixed:
+        st = gemmi.read_pdb(str(path), split_chain_on_ter=False)
+        st.setup_entities()
+        return st
+
+    logger.warning(
+        'receptor %s: stripped numeric per-atom values from PDB segID columns '
+        '67-76 on %d atoms',
+        path.name,
+        n_fixed,
+    )
+    st = gemmi.read_pdb_string(''.join(lines), split_chain_on_ter=False)
+    st.setup_entities()
+    return st
 
 
 def get_rdkit_mol(data: Union[str, Path]):
     if isinstance(data, str):
         mol = Chem.MolFromSmiles(data)
     elif isinstance(data, Path):
-        if data.suffix == '.pdb':
-            mol = Chem.MolFromPDBFile(data)
-        elif data.suffix == '.sdf':
-            mol = Chem.SDMolSupplier(data)[0]
-        elif data.suffix == '.mol2':
-            mol = Chem.MolFromMol2File(data)
-        elif data.suffix == '.mol':
-            mol = Chem.MolFromMolFile(data)
+        suffix = data.suffix.lower()
+        if suffix == '.pdb':
+            mol = Chem.MolFromPDBFile(str(data))
+        elif suffix == '.sdf':
+            suppl = Chem.SDMolSupplier(str(data))
+            mol = suppl[0] if suppl and len(suppl) else None
+        elif suffix == '.mol2':
+            mol = Chem.MolFromMol2File(str(data))
+        elif suffix == '.mol':
+            mol = Chem.MolFromMolFile(str(data))
         else:
             print(f"Invalid file extension: {data.suffix}")
             return None
     else:
         print(f"Invalid data type: {type(data)}")
         return None
-    
+
     if mol is None:
         print(f"Failed to create RDKit molecule from {data}")
         return None
-    
+
     return mol
 
 
 ### For proteins ###
 
-def get_ref_aa_data(aa_code: str):
 
-    aa_path = Path(f'./.refs/{aa_code}.npz')
-    if not aa_path.exists():
-        # Lazy import to avoid circular dependency
+def _resolve_aa_npz_path(aa_code: str) -> Path:
+    target = aa_code if aa_code in STD_AA_ATOMS else 'UNK'
+    bundled = REFS_DIR / f'{target}.npz'
+    if bundled.exists():
+        return bundled
+    cached = get_refs_cache_dir() / f'{target}.npz'
+    if not cached.exists():
         from .reference import generate_aa_reference_data
-        generate_aa_reference_data(aa_code)
-    data = np.load(aa_path, allow_pickle=True)
-    return data
+        generate_aa_reference_data(target)
+    return bundled if bundled.exists() else cached
+
+
+def get_ref_aa_data(aa_code: str):
+    aa_path = _resolve_aa_npz_path(aa_code)
+    return np.load(aa_path, allow_pickle=True)
+
 
 class ExcludeFlags:
-    '''
-    Flags for filtering atoms during CIF/PDB parsing.
-    Set flags to True to EXCLUDE those entries.
-    '''
+    """Flags for filtering atoms during CIF/PDB parsing."""
+
     def __init__(
         self,
         hetatm: bool = True,
@@ -98,7 +181,7 @@ class ExcludeFlags:
         hydrogens: bool = True,
         water: bool = True,
         deuterium: bool = True,
-        oxt_oxygen: bool = True
+        oxt_oxygen: bool = True,
     ):
         self.hetatm = hetatm
         self.altloc = altloc
@@ -114,56 +197,146 @@ class ExcludeFlags:
         group_pdb: str,
         atom_id: str,
         comp_id: str,
-        altloc: str,
+        altloc: str = '.',
     ) -> bool:
-        '''
-        Check if an atom record should be excluded based on flags.
-        Returns True if the atom should be EXCLUDED.
-        '''
-        if self.hetatm and group_pdb != 'ATOM': # Exclude all but ATOM records
-            return True
+        """Check non-altloc atom exclusion rules.
 
-        if self.altloc and altloc not in ('.', ''):
+        Note: ``self.altloc`` is resolved per residue using occupancy (selecting
+        the highest-occupancy conformer rather than dropping all altloc atoms).
+        """
+        if self.hetatm and group_pdb != 'ATOM':
             return True
-
         if self.hydrogens and atom_id.strip().startswith('H'):
             return True
-
         if self.water and comp_id.upper() in self.WATER_RESIDUES:
             return True
-
         if self.deuterium and atom_id.strip().startswith('D'):
             return True
-        
         if self.oxt_oxygen and atom_id.strip().endswith('OXT'):
             return True
-
         return False
 
     @classmethod
     def default(cls) -> 'ExcludeFlags':
-        '''Standard exclusion for protein structure analysis.'''
         return cls()
 
     @classmethod
     def keep_all(cls) -> 'ExcludeFlags':
-        '''Keep everything (no exclusions).'''
         return cls(
             hetatm=False, altloc=False, hydrogens=False,
-            water=False, deuterium=False, oxt_oxygen=False
+            water=False, deuterium=False, oxt_oxygen=False,
         )
 
     @classmethod
     def protein_only(cls) -> 'ExcludeFlags':
-        '''Strict protein-only parsing (no ligands, waters, or hydrogens).'''
         return cls(
             hetatm=True, altloc=True, hydrogens=True,
-            water=True, deuterium=True, oxt_oxygen=True
+            water=True, deuterium=True, oxt_oxygen=True,
         )
 
 
-def gemmi_parse_protein(block, excludeflags: Optional[ExcludeFlags] = None):
+def _normalize_altloc(altloc: Optional[str]) -> str:
+    if altloc is None:
+        return ''
+    s = str(altloc).strip()
+    return '' if s in ('', '.', '?', '\0') else s
 
+
+def _resolve_residue_altlocs(atoms: List[Dict], resolve_altloc: bool) -> List[Dict]:
+    """Select one consistent conformer per residue weighted by occupancy.
+
+    Atoms without an altloc indicator (``''`` / ``'.'``) are shared across all
+    conformers. When split conformers exist (e.g. ``A`` at occupancy 0.35 and
+    ``B`` at occupancy 0.65), the conformer with the highest total occupancy in
+    the residue wins (ties broken by first appearance, typically ``A``). If any
+    duplicate atom names still remain, the highest-occupancy atom is kept.
+    """
+    if not resolve_altloc or not atoms:
+        return atoms
+
+    alt_occ_sum: Dict[str, float] = {}
+    alt_order: List[str] = []
+    for a in atoms:
+        alt = _normalize_altloc(a.get('altloc'))
+        if alt:
+            if alt not in alt_occ_sum:
+                alt_occ_sum[alt] = 0.0
+                alt_order.append(alt)
+            alt_occ_sum[alt] += float(a.get('occupancy', 1.0))
+
+    winning_alt: Optional[str] = None
+    if alt_order:
+        winning_alt = max(alt_order, key=lambda k: alt_occ_sum[k])
+
+    kept: List[Dict] = []
+    by_name: Dict[str, int] = {}
+    for a in atoms:
+        alt = _normalize_altloc(a.get('altloc'))
+        if alt and winning_alt is not None and alt != winning_alt:
+            continue
+        name = a['name']
+        occ = float(a.get('occupancy', 1.0))
+        if name in by_name:
+            prev_idx = by_name[name]
+            if occ > float(kept[prev_idx].get('occupancy', 1.0)):
+                kept[prev_idx] = a
+        else:
+            by_name[name] = len(kept)
+            kept.append(a)
+    return kept
+
+
+def resolve_structure_altlocs(st: gemmi.Structure) -> None:
+    """Resolve alternative conformations per residue in *st* by highest occupancy.
+
+    Unlike ``gemmi.Structure.remove_alternative_conformations()`` (which keeps
+    the first-seen altloc label regardless of occupancy), this selects the
+    conformer label with the highest summed occupancy within each residue, clears
+    ``atom.altloc`` to ``'\\0'`` on kept atoms, and deduplicates any remaining
+    same-name atoms by highest occupancy.
+    """
+    for model in st:
+        for chain in model:
+            for residue in chain:
+                alt_occ_sum: Dict[str, float] = {}
+                alt_order: List[str] = []
+                for atom in residue:
+                    alt = _normalize_altloc(atom.altloc)
+                    if alt:
+                        if alt not in alt_occ_sum:
+                            alt_occ_sum[alt] = 0.0
+                            alt_order.append(alt)
+                        alt_occ_sum[alt] += float(atom.occ)
+
+                winning_alt = (
+                    max(alt_order, key=lambda k: alt_occ_sum[k]) if alt_order else None
+                )
+
+                kept_indices: List[int] = []
+                by_name: Dict[str, int] = {}
+                for idx, atom in enumerate(residue):
+                    alt = _normalize_altloc(atom.altloc)
+                    if alt and winning_alt is not None and alt != winning_alt:
+                        continue
+                    name = atom.name.strip()
+                    if name in by_name:
+                        pos_in_kept = by_name[name]
+                        prev_atom = residue[kept_indices[pos_in_kept]]
+                        if float(atom.occ) > float(prev_atom.occ):
+                            kept_indices[pos_in_kept] = idx
+                    else:
+                        by_name[name] = len(kept_indices)
+                        kept_indices.append(idx)
+
+                keep_set = set(kept_indices)
+                for idx in range(len(residue) - 1, -1, -1):
+                    if idx not in keep_set:
+                        del residue[idx]
+                    else:
+                        residue[idx].altloc = '\0'
+
+
+def gemmi_parse_protein(block, excludeflags: Optional[ExcludeFlags] = None):
     if excludeflags is None:
         excludeflags = ExcludeFlags.default()
 
@@ -178,264 +351,335 @@ def gemmi_parse_protein(block, excludeflags: Optional[ExcludeFlags] = None):
     col_y_data = block.find_values('_atom_site.Cartn_y')
     col_z_data = block.find_values('_atom_site.Cartn_z')
     altloc_data = block.find_values('_atom_site.label_alt_id')
-    # Author numbering, kept alongside label_seq_id so the predicted-pocket
-    # overlay can match residues in a gemmi structure (which is author-numbered).
-    # Without it process.build_pocket falls back to the label_seq ordinal and the
-    # overlay silently misses every residue whose ordinal != author number.
+    occ_data = block.find_values('_atom_site.occupancy')
+    model_num_data = block.find_values('_atom_site.pdbx_PDB_model_num')
     auth_seq_data = block.find_values('_atom_site.auth_seq_id')
+    auth_asym_data = block.find_values('_atom_site.auth_asym_id')
     ins_code_data = block.find_values('_atom_site.pdbx_PDB_ins_code')
 
-    # as_string strips mmCIF quoting. A long sequence is stored as a multi-line
-    # text field delimited by ';', and find_values hands back those delimiters
-    # verbatim; sanitize_sequence then turns each ';' into an 'X', prepending one
-    # residue and shifting every label_seq_id by one against the sequence, so
-    # ESM3Extractor attaches each pocket residue the embedding of its predecessor.
-    sequences = [gemmi.cif.as_string(s)
-                 for s in block.find_values('_entity_poly.pdbx_seq_one_letter_code_can')]
-
-    block.find_values('_struct_asym.id')
-    block.find_values('_struct_asym.entity_id')
-    
-    asym_to_entity = {asym_id: entity_id for asym_id, entity_id in zip(asym_id_data, entity_id_data)}
-
-    # Hierarchical data structure: chain -> residue -> atoms
-    structure = {}
-
-    # Both author columns are optional; fall back so zip() never truncates.
-    n_rows = len(comp_id_data)
-    auth_seq_col = list(auth_seq_data) if len(auth_seq_data) == n_rows else list(seq_id_data)
-    ins_code_col = list(ins_code_data) if len(ins_code_data) == n_rows else [''] * n_rows
-
-    for i, (group_pdb, atom_type, atom_id, comp_id, asym_id, entity_id, seq_id, col_x, col_y, col_z, altloc, auth_seq, ins_code) in enumerate(
-        zip(pdb_group_data, atom_type_data, atom_id_data, comp_id_data, asym_id_data, entity_id_data, seq_id_data, col_x_data, col_y_data, col_z_data, altloc_data, auth_seq_col, ins_code_col)
-    ):
-        
-        try:
-            entity_id = int(asym_to_entity[asym_id])
-        except:
-            if len(entity_id) == 1:
-                entity_id = ord(entity_id.upper()) - ord('A') + 1
-            else:
-                print(f"Failed to get entity_id for {asym_id}")
+    # Map _entity_poly sequences by explicit entity_id (not positional entity_id - 1).
+    poly_eids = list(block.find_values('_entity_poly.entity_id'))
+    poly_seqs = [
+        sanitize_sequence(gemmi.cif.as_string(s))
+        for s in block.find_values('_entity_poly.pdbx_seq_one_letter_code_can')
+    ]
+    seq_by_entity: Dict[int, str] = {}
+    for idx, raw_seq in enumerate(poly_seqs):
+        if idx < len(poly_eids):
+            try:
+                seq_by_entity[int(gemmi.cif.as_string(poly_eids[idx]))] = raw_seq
                 continue
-            
-        # Use full label_asym_id (e.g. "1.A", "2.A") to keep biological-assembly
-        # copies as distinct chains. Stripping the prefix collapses copies into
-        # one chain dict and merges atoms from different assemblies under the
-        # same res_key, causing stored coords to come from the wrong copy
-        # (see bug audit in v2_plinder/pocket_cutoff_violations.json).
-        chain_id = asym_id.upper()
-        
+            except (TypeError, ValueError):
+                pass
+        seq_by_entity[idx + 1] = raw_seq
+
+    struct_asym_ids = list(block.find_values('_struct_asym.id'))
+    struct_asym_eids = list(block.find_values('_struct_asym.entity_id'))
+    asym_to_entity: Dict[str, str] = {}
+    if len(struct_asym_ids) == len(struct_asym_eids) and struct_asym_ids:
+        for aid, eid in zip(struct_asym_ids, struct_asym_eids):
+            asym_to_entity[gemmi.cif.as_string(aid)] = gemmi.cif.as_string(eid)
+    for aid, eid in zip(asym_id_data, entity_id_data):
+        asym_to_entity.setdefault(aid, eid)
+
+    n_rows = len(col_x_data)
+    if n_rows == 0:
+        return {}
+    comp_col = list(comp_id_data) if len(comp_id_data) == n_rows else list(block.find_values('_atom_site.auth_comp_id'))
+    atom_col = list(atom_id_data) if len(atom_id_data) == n_rows else list(block.find_values('_atom_site.auth_atom_id'))
+    grp_col = list(pdb_group_data) if len(pdb_group_data) == n_rows else ['ATOM'] * n_rows
+    type_col = list(atom_type_data) if len(atom_type_data) == n_rows else ['C'] * n_rows
+    asym_col = list(asym_id_data) if len(asym_id_data) == n_rows else (list(auth_asym_data) if len(auth_asym_data) == n_rows else ['A'] * n_rows)
+    eid_col = list(entity_id_data) if len(entity_id_data) == n_rows else ['1'] * n_rows
+    seq_col = list(seq_id_data) if len(seq_id_data) == n_rows else (list(auth_seq_data) if len(auth_seq_data) == n_rows else ['.'] * n_rows)
+    auth_seq_col = list(auth_seq_data) if len(auth_seq_data) == n_rows else seq_col
+    auth_asym_col = list(auth_asym_data) if len(auth_asym_data) == n_rows else asym_col
+    ins_code_col = list(ins_code_data) if len(ins_code_data) == n_rows else [''] * n_rows
+    altloc_col = list(altloc_data) if len(altloc_data) == n_rows else ['.'] * n_rows
+    model_col = list(model_num_data) if len(model_num_data) == n_rows else ['1'] * n_rows
+
+    occ_floats: List[float] = []
+    if len(occ_data) == n_rows:
+        for v in occ_data:
+            try:
+                occ_floats.append(float(v))
+            except (TypeError, ValueError):
+                occ_floats.append(1.0)
+    else:
+        occ_floats = [1.0] * n_rows
+    has_positive_occ = any(o > 0.0 for o in occ_floats)
+
+    first_model: Optional[str] = None
+    structure: Dict = {}
+
+    for (
+        group_pdb, atom_type, atom_id, comp_id, asym_id, raw_eid, seq_id,
+        col_x, col_y, col_z, altloc, occ, model_num, auth_seq, auth_asym, ins_code,
+    ) in zip(
+        grp_col, type_col, atom_col, comp_col, asym_col,
+        eid_col, seq_col, col_x_data, col_y_data, col_z_data,
+        altloc_col, occ_floats, model_col, auth_seq_col, auth_asym_col, ins_code_col,
+    ):
+        m_str = gemmi.cif.as_string(model_num).strip() or '1'
+        if first_model is None:
+            first_model = m_str
+        elif m_str != first_model:
+            continue
+
+        atom_name = gemmi.cif.as_string(atom_id).strip()
+        comp_name = gemmi.cif.as_string(comp_id).strip()
+        grp_str = gemmi.cif.as_string(group_pdb).strip()
+
         if excludeflags.should_exclude(
-            group_pdb=group_pdb,
-            atom_id=atom_id,
-            comp_id=comp_id,
-            altloc=altloc,
+            group_pdb=grp_str,
+            atom_id=atom_name,
+            comp_id=comp_name,
         ):
             continue
-        
-        # Sequence processing - sanitize to handle (UNK), (ACE), (MSE), etc.
-        sequence_current = sanitize_sequence(sequences[entity_id-1])
-                
+        if comp_name.upper() not in AA_3_TO_1:
+            continue
+
+        # Drop zero-occupancy crystallographic dummy coordinates when positive occupancies exist.
+        if has_positive_occ and occ <= 0.0:
+            continue
+
+        seq_str = gemmi.cif.as_string(seq_id).strip()
+        if seq_str in ('', '.', '?'):
+            # Fallback for minimal/converted mmCIFs lacking _entity_poly_seq
+            seq_str = gemmi.cif.as_string(auth_seq).strip()
+        if seq_str in ('', '.', '?'):
+            continue
+        try:
+            seq_num = int(seq_str)
+        except ValueError:
+            continue
+
+        eid_lookup = asym_to_entity.get(asym_id, raw_eid)
+        eid_str = gemmi.cif.as_string(eid_lookup).strip()
+        if eid_str in ('', '.', '?'):
+            entity_id = 1
+        else:
+            try:
+                entity_id = int(eid_str)
+            except ValueError:
+                if len(eid_str) == 1 and eid_str.isalpha():
+                    entity_id = ord(eid_str.upper()) - ord('A') + 1
+                else:
+                    entity_id = 1
+
+        asym_clean = gemmi.cif.as_string(asym_id).strip()
+        auth_chain_clean = gemmi.cif.as_string(auth_asym).strip()
+        if asym_clean in ('', '.', '?'):
+            asym_clean = auth_chain_clean
+        if not auth_chain_clean or auth_chain_clean in ('.', '?'):
+            auth_chain_clean = asym_clean
+        if not asym_clean:
+            continue
+        chain_id = asym_clean.upper()
+
         if chain_id not in structure:
             structure[chain_id] = {
-                (None, 'sequence'): sequence_current
+                (None, 'sequence'): seq_by_entity.get(entity_id, ''),
             }
-        
-        aa_1_letter = AA_3_TO_1.get(comp_id.upper(), 'X')  # Non-standard → 'X' (UNK)
-        res_key = (int(seq_id), aa_1_letter)
+
+        aa_1_letter = AA_3_TO_1.get(comp_name.upper(), 'X')
+        res_key = (seq_num, aa_1_letter)
 
         if res_key not in structure[chain_id]:
-            icode = '' if ins_code in (None, '', '.', '?', False) else str(ins_code).strip()
+            icode_s = gemmi.cif.as_string(ins_code).strip()
+            icode = '' if icode_s in ('', '.', '?') else icode_s
             try:
-                pdb_resnum = int(auth_seq)
+                pdb_resnum = int(gemmi.cif.as_string(auth_seq).strip())
             except (TypeError, ValueError):
-                pdb_resnum = int(seq_id)
+                pdb_resnum = seq_num
             structure[chain_id][res_key] = {
-                'resname': comp_id,
-                'resnum': int(seq_id),
-                'pdb_resnum': pdb_resnum,  # author numbering, for the pocket overlay
+                'resname': comp_name,
+                'resnum': seq_num,
+                'pdb_resnum': pdb_resnum,
                 'pdb_icode': icode,
-                'entity_id': int(entity_id),
-                'atoms': []
+                'auth_chain_id': auth_chain_clean,
+                'entity_id': entity_id,
+                'atoms': [],
             }
-        
+
+        alt_clean = _normalize_altloc(gemmi.cif.as_string(altloc))
         structure[chain_id][res_key]['atoms'].append({
-            'name': atom_id,
-            'element': atom_type,
+            'name': atom_name,
+            'element': gemmi.cif.as_string(atom_type).strip(),
             'coords': [float(col_x), float(col_y), float(col_z)],
-            'altloc': altloc,
+            'altloc': alt_clean or '.',
+            'occupancy': occ,
         })
 
+    # Resolve altlocs per residue (highest-occupancy conformer) and backfill missing sequences.
+    for chain_id in list(structure.keys()):
+        chain_dict = structure[chain_id]
+        for key in list(chain_dict.keys()):
+            if key[0] is None:
+                continue
+            atoms = _resolve_residue_altlocs(chain_dict[key]['atoms'], excludeflags.altloc)
+            if not atoms:
+                del chain_dict[key]
+            else:
+                chain_dict[key]['atoms'] = atoms
+
+        res_entries = sorted(
+            ((k[0], k[1]) for k in chain_dict.keys() if k[0] is not None),
+            key=lambda x: x[0],
+        )
+        if not res_entries:
+            del structure[chain_id]
+            continue
+        if not chain_dict.get((None, 'sequence')):
+            max_seq = max(sn for sn, _ in res_entries)
+            seq_buf = ['X'] * max_seq
+            for sn, aa1 in res_entries:
+                if 1 <= sn <= max_seq:
+                    seq_buf[sn - 1] = aa1
+            chain_dict[(None, 'sequence')] = ''.join(seq_buf)
+
     return structure
-    
-    
+
+
 def parse_cif(path: Path):
     cif_doc = gemmi.cif.read_file(str(path))
     block = cif_doc.sole_block()
-    parsed_data = gemmi_parse_protein(block)
-
-    return parsed_data
+    return gemmi_parse_protein(block)
 
 
 def gemmi_parse_pdb(structure: gemmi.Structure, excludeflags: Optional[ExcludeFlags] = None):
-    '''
-    Parse protein structure from gemmi Structure object (loaded from PDB).
-    Returns the same format as gemmi_parse_protein (CIF parser).
-    '''
+    """Parse protein structure from a ``gemmi.Structure`` (first model only)."""
     if excludeflags is None:
         excludeflags = ExcludeFlags.default()
 
-    result = {}
+    if len(structure) == 0:
+        return {}
 
-    for model in structure:
-        for chain in model:
-            # Preserve case: PDB files may contain both 'A' and 'a' chain copies
-            # (lowercase = biological-assembly mirror). Uppercasing collapses them
-            # into one chain dict and merges atoms from different copies, causing
-            # stored coords to be from the wrong copy.
-            chain_id = chain.name
+    # Clone first model only so NMR multi-model PDBs never merge frames.
+    st = gemmi.Structure()
+    st.name = structure.name
+    st.add_model(structure[0].clone())
 
-            # First pass: collect residues in order (handling insertion codes)
-            if chain_id not in result:
-                # Collect all residues with their full seqid (num + icode)
-                residue_list = []  # List of (num, icode, aa_1) in order
-                for residue in chain:
-                    if residue.name.upper() in AA_3_TO_1:
-                        aa_1 = AA_3_TO_1[residue.name.upper()]
-                        icode = residue.seqid.icode.strip() if residue.seqid.icode else ''
-                        residue_list.append((residue.seqid.num, icode, aa_1))
+    # Check if positive occupancies are populated; if so, strip zero-occupancy dummy atoms
+    # before conformer resolution so unmodelled 0.00-occ atoms become missing_mask=True.
+    has_positive_occ = any(
+        atom.occ > 0.0
+        for ch in st[0]
+        for res in ch
+        for atom in res
+    )
+    if has_positive_occ:
+        for ch in st[0]:
+            for res in ch:
+                for idx in range(len(res) - 1, -1, -1):
+                    if res[idx].occ <= 0.0:
+                        del res[idx]
 
-                # Build sequence in residue order (no gap filling for insertion codes)
-                seq_chars = []
-                resid_to_seq_idx = {}  # Map (num, icode) -> seq_idx
-                for num, icode, aa_1 in residue_list:
-                    resid_key = (num, icode)
-                    if resid_key not in resid_to_seq_idx:
-                        seq_chars.append(aa_1)
-                        resid_to_seq_idx[resid_key] = len(seq_chars) - 1
+    if excludeflags.altloc:
+        # Keeps the highest-occupancy conformer consistently per residue.
+        resolve_structure_altlocs(st)
 
-                sequence = ''.join(seq_chars)
+    result: Dict = {}
+    model = st[0]
 
-                result[chain_id] = {
-                    (None, 'sequence'): sequence,
-                    (None, 'resid_to_seq_idx'): resid_to_seq_idx,
-                }
+    for chain in model:
+        chain_id = chain.name
+        if chain_id not in result:
+            result[chain_id] = {
+                (None, 'sequence'): '',
+                (None, 'resid_to_seq_idx'): {},
+                '_seq_chars': [],
+            }
 
-            # Second pass: extract residue data
-            for residue in chain:
-                resname = residue.name.upper()
-                resnum = residue.seqid.num
-                icode = residue.seqid.icode.strip() if residue.seqid.icode else ''
+        seq_chars: List[str] = result[chain_id]['_seq_chars']
+        resid_to_seq_idx: Dict = result[chain_id][(None, 'resid_to_seq_idx')]
 
-                if excludeflags.water and resname in ExcludeFlags.WATER_RESIDUES:
-                    continue
+        for residue in chain:
+            resname = residue.name.upper()
+            resnum = residue.seqid.num
+            icode = residue.seqid.icode.strip() if residue.seqid.icode else ''
 
-                is_hetatm = (residue.het_flag == 'H')
-                if excludeflags.hetatm and is_hetatm:
-                    continue
-
-                if resname not in AA_3_TO_1:
-                    continue
-
-                aa_1_letter = AA_3_TO_1.get(resname, 'X')
-                # Include insertion code in key to avoid collisions
-                res_key = (resnum, icode, aa_1_letter) if icode else (resnum, aa_1_letter)
-
-                if res_key not in result[chain_id]:
-                    # Get seq_idx from mapping (1-indexed for compatibility with CIF)
-                    resid_to_seq_idx = result[chain_id].get((None, 'resid_to_seq_idx'), {})
-                    resid_key = (resnum, icode)
-                    seq_idx = resid_to_seq_idx.get(resid_key, len(resid_to_seq_idx))
-
-                    result[chain_id][res_key] = {
-                        'resname': resname,
-                        'resnum': seq_idx + 1,  # Store 1-indexed seq position (like CIF seq_id)
-                        'pdb_resnum': resnum,   # Keep original PDB numbering
-                        'pdb_icode': icode,     # Store insertion code
-                        'entity_id': 1,
-                        'atoms': []
-                    }
-
-                for atom in residue:
-                    atom_name = atom.name
-                    element = atom.element.name
-                    altloc = atom.altloc if atom.altloc else '.'
-
-                    # Apply exclusion filters (excluding hetatm check since we did it above)
-                    group_pdb = 'ATOM'  # Already filtered hetatm residues above
-
-                    if excludeflags.hydrogens and atom_name.strip().startswith('H'):
-                        continue
-
-                    if excludeflags.deuterium and atom_name.strip().startswith('D'):
-                        continue
-
-                    if excludeflags.altloc and altloc not in ('.', '', '\0'):
-                        continue
-
-                    if excludeflags.oxt_oxygen and atom_name.strip() == 'OXT':
-                        continue
-
-                    result[chain_id][res_key]['atoms'].append({
-                        'name': atom_name,
-                        'element': element,
-                        'coords': [atom.pos.x, atom.pos.y, atom.pos.z],
-                        'altloc': altloc if altloc != '\0' else '.',
-                    })
-
-    # Remove empty residues (all atoms filtered out)
-    # Skip metadata keys: (None, 'sequence') and (None, 'resid_to_seq_idx')
-    for chain_id in list(result.keys()):
-        for key in list(result[chain_id].keys()):
-            if key[0] is None:  # Skip metadata keys
+            if excludeflags.water and resname in ExcludeFlags.WATER_RESIDUES:
                 continue
-            if len(result[chain_id][key]['atoms']) == 0:
-                del result[chain_id][key]
+            if excludeflags.hetatm and residue.het_flag == 'H':
+                continue
+            if resname not in AA_3_TO_1:
+                continue
+
+            atoms_out: List[Dict] = []
+            seen_names = set()
+            for atom in residue:
+                atom_name = atom.name.strip()
+                if excludeflags.hydrogens and atom_name.startswith('H'):
+                    continue
+                if excludeflags.deuterium and atom_name.startswith('D'):
+                    continue
+                if excludeflags.oxt_oxygen and atom_name == 'OXT':
+                    continue
+                if excludeflags.altloc and atom_name in seen_names:
+                    continue
+                seen_names.add(atom_name)
+                alt = _normalize_altloc(atom.altloc) or '.'
+                atoms_out.append({
+                    'name': atom_name,
+                    'element': atom.element.name,
+                    'coords': [atom.pos.x, atom.pos.y, atom.pos.z],
+                    'altloc': alt,
+                    'occupancy': float(atom.occ),
+                })
+
+            if not atoms_out:
+                continue
+
+            aa_1_letter = AA_3_TO_1.get(resname, 'X')
+            seq_idx = len(seq_chars)
+            seq_chars.append(aa_1_letter)
+            resid_key = (resnum, icode)
+            resid_to_seq_idx.setdefault(resid_key, seq_idx)
+
+            base_key = (resnum, icode, aa_1_letter) if icode else (resnum, aa_1_letter)
+            res_key = base_key if base_key not in result[chain_id] else (*base_key, seq_idx + 1)
+
+            result[chain_id][res_key] = {
+                'resname': resname,
+                'resnum': seq_idx + 1,
+                'pdb_resnum': resnum,
+                'pdb_icode': icode,
+                'auth_chain_id': chain_id,
+                'entity_id': 1,
+                'atoms': atoms_out,
+            }
+
+    for chain_id in list(result.keys()):
+        seq_chars = result[chain_id].pop('_seq_chars', [])
+        if not seq_chars:
+            del result[chain_id]
+        else:
+            result[chain_id][(None, 'sequence')] = ''.join(seq_chars)
 
     return result
 
 
 def parse_pdb(path: Path):
-    '''
-    Parse PDB file and return structure in same format as parse_cif.
-    '''
-    structure = gemmi.read_pdb(str(path), split_chain_on_ter=False)
-    structure.setup_entities()
-    parsed_data = gemmi_parse_pdb(structure)
-    return parsed_data
+    structure = read_structure_sanitised(path)
+    return gemmi_parse_pdb(structure)
 
 
 def parse_structure(path: Union[str, Path]):
-    '''
-    Parse protein structure file (CIF or PDB) automatically based on extension.
-    Returns the same format regardless of input type.
-    '''
     path = Path(path)
     suffix = path.suffix.lower()
-
     if suffix in ('.cif', '.mmcif'):
         return parse_cif(path)
-    elif suffix in ('.pdb', '.ent'):
+    if suffix in ('.pdb', '.ent'):
         return parse_pdb(path)
-    else:
-        raise ValueError(f"Unsupported file format: {suffix}. Use .cif, .mmcif, .pdb, or .ent")
+    raise ValueError(f"Unsupported file format: {suffix}. Use .cif, .mmcif, .pdb, or .ent")
 
 
 ### For ligands ###
 
-def compute_mol_context(mol: Chem.Mol) -> Dict:
-    '''
-    Pre-compute molecule-level descriptors needed for discriminating per-atom
-    features. Run once per molecule, then passed to extract_atom_data so each
-    atom can read its own context without recomputing.
 
-    Returns:
-        gasteiger:   list of partial charges (NaN/Inf -> 0.0), indexed by atom
-        donors/acceptors/hydrophobes: sets of atom indices
-        atom_bits:   {atom_idx: set(morgan_bit)} for radius-MORGAN_RADIUS
-                     environments centered on that atom
-    '''
+def compute_mol_context(mol: Chem.Mol) -> Dict:
+    """Pre-compute molecule-level descriptors needed for per-atom features."""
     AllChem.ComputeGasteigerCharges(mol)
     gasteiger = []
     for atom in mol.GetAtoms():
@@ -453,7 +697,7 @@ def compute_mol_context(mol: Chem.Mol) -> Dict:
             hydrophobes.update(feat.GetAtomIds())
 
     morgan_gen = rdFingerprintGenerator.GetMorganGenerator(
-        radius=MORGAN_RADIUS, fpSize=MORGAN_NBITS
+        radius=MORGAN_RADIUS, fpSize=MORGAN_NBITS,
     )
     ao = rdFingerprintGenerator.AdditionalOutput()
     ao.AllocateBitInfoMap()
@@ -463,15 +707,15 @@ def compute_mol_context(mol: Chem.Mol) -> Dict:
         for center_idx, _radius in envs:
             atom_bits[center_idx].add(bit)
 
-    # Stereochemistry: assign CIP (R/S) labels and flag (possible) stereocenters.
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True, flagPossibleStereoCenters=True)
     rdCIPLabeler.AssignCIPLabels(mol)
-    cip_codes = {}
-    for atom in mol.GetAtoms():
-        cip_codes[atom.GetIdx()] = atom.GetProp('_CIPCode') if atom.HasProp('_CIPCode') else ''
+    cip_codes = {
+        atom.GetIdx(): (atom.GetProp('_CIPCode') if atom.HasProp('_CIPCode') else '')
+        for atom in mol.GetAtoms()
+    }
     stereocenters = {
         idx for idx, _ in Chem.FindMolChiralCenters(
-            mol, includeUnassigned=True, useLegacyImplementation=False
+            mol, includeUnassigned=True, useLegacyImplementation=False,
         )
     }
 
@@ -487,7 +731,7 @@ def compute_mol_context(mol: Chem.Mol) -> Dict:
 
 
 def get_neighbor_element_counts(atom: Chem.Atom) -> Dict[str, int]:
-    '''Count bonded heavy-atom neighbors per element class (hydrogens ignored).'''
+    """Count bonded heavy-atom neighbors per element class (hydrogens ignored)."""
     counts = {cls: 0 for cls in NEIGHBOR_ELEMENT_CLASSES}
     for nbr in atom.GetNeighbors():
         sym = nbr.GetSymbol()
@@ -502,55 +746,36 @@ def get_neighbor_element_counts(atom: Chem.Atom) -> Dict[str, int]:
     return counts
 
 
-def extract_atom_data(atom: Chem.Atom, name: Optional[str] = None,
-                      mol_ctx: Optional[Dict] = None) -> Dict:
-    '''
-    Extracts static/intrinsic features from an atom plus, when ``mol_ctx`` is
-    provided, discriminating molecular-context descriptors (Gasteiger charge,
-    pharmacophore flags, per-atom Morgan environment).
-    '''
-
-    # Name is for amino acids, where names can be a fair discriminator
+def extract_atom_data(
+    atom: Chem.Atom,
+    name: Optional[str] = None,
+    mol_ctx: Optional[Dict] = None,
+) -> Dict:
     if name is None:
         name = atom.GetSymbol()
-    
+
     atomic_num = atom.GetAtomicNum()
-    pt_row = PERIODIC_TABLE.loc[PERIODIC_TABLE['atomic_number'] == atomic_num]
-    # Handle lanthanides & actinides
-    group = pt_row['group'].values[0]
-    if np.isnan(group):
-        group = 19 # Assign lanthanides & actinides to group 19
-    
+    group, period, pauling_en = _PT_BY_Z.get(atomic_num, (19, None, None))
+
     data = {
-        # Basic identity
         'name': name,
         'symbol': atom.GetSymbol(),
         'index': atom.GetIdx(),
         'atomic_number': atomic_num,
-
-        # Periodic table properties (static)
-        'group': int(group),
-        'period': int(pt_row['period'].values[0]) if len(pt_row) else None,
-        'pauling_en': float(pt_row['pauling_en'].values[0]) if len(pt_row) else None,
-
-        # Valence and bonding
+        'group': group,
+        'period': period,
+        'pauling_en': pauling_en,
         'formal_charge': atom.GetFormalCharge(),
         'num_radical_electrons': atom.GetNumRadicalElectrons(),
         'hybridization': str(atom.GetHybridization()),
         'total_valence': atom.GetTotalValence(),
         'explicit_valence': atom.GetValence(which=Chem.ValenceType.EXPLICIT),
         'implicit_valence': atom.GetValence(which=Chem.ValenceType.IMPLICIT),
-
-        # Hydrogen info
         'total_num_hs': atom.GetTotalNumHs(),
         'num_explicit_hs': atom.GetNumExplicitHs(),
         'num_implicit_hs': atom.GetNumImplicitHs(),
-
-        # Degree (number of bonded neighbors)
         'degree': atom.GetDegree(),
         'total_degree': atom.GetTotalDegree(),
-
-        # Ring and aromaticity
         'is_aromatic': atom.GetIsAromatic(),
         'is_in_ring': atom.IsInRing(),
         'is_in_ring_size_3': atom.IsInRingSize(3),
@@ -559,15 +784,10 @@ def extract_atom_data(atom: Chem.Atom, name: Optional[str] = None,
         'is_in_ring_size_6': atom.IsInRingSize(6),
         'is_in_ring_size_7': atom.IsInRingSize(7),
         'is_in_ring_size_8': atom.IsInRingSize(8),
-
-        # Stereochemistry
         'chiral_tag': str(atom.GetChiralTag().name),
-
-        # Bonded heavy-neighbor element composition (topology-only, canonical)
         'neighbor_elements': get_neighbor_element_counts(atom),
     }
 
-    # Molecular-context descriptors (require the owning molecule)
     if mol_ctx is not None:
         idx = atom.GetIdx()
         data['gasteiger_charge'] = mol_ctx['gasteiger'][idx]
@@ -590,16 +810,10 @@ def extract_atom_data(atom: Chem.Atom, name: Optional[str] = None,
 
 
 def extract_bond_data(bond: Chem.Bond) -> Dict:
-
-    data = {
-        # Bond endpoints
+    return {
         'begin_atom_idx': bond.GetBeginAtomIdx(),
         'end_atom_idx': bond.GetEndAtomIdx(),
-
-        # Bond type
         'bond_type': str(bond.GetBondType().name),
-
-        # Properties
         'is_aromatic': bond.GetIsAromatic(),
         'is_conjugated': bond.GetIsConjugated(),
         'is_in_ring': bond.IsInRing(),
@@ -609,54 +823,40 @@ def extract_bond_data(bond: Chem.Bond) -> Dict:
         'is_in_ring_size_6': bond.IsInRingSize(6),
         'is_in_ring_size_7': bond.IsInRingSize(7),
         'is_in_ring_size_8': bond.IsInRingSize(8),
-
-        # Stereochemistry
         'stereo': str(bond.GetStereo()),
         'bond_dir': str(bond.GetBondDir()),
     }
 
-    return data
 
-def extract_coordinates(mol: Chem.Mol) -> np.ndarray:
-    '''
-    Extracts 3D coordinates from a molecule if available.
-    Returns array of shape [num_atoms, 3] or None if no conformer.
-    '''
+def extract_coordinates(mol: Chem.Mol) -> Optional[np.ndarray]:
     if mol.GetNumConformers() == 0:
         return None
-
-    conf = mol.GetConformer(0)
-    coords = []
-    for i in range(mol.GetNumAtoms()):
-        pos = conf.GetAtomPosition(i)
-        coords.append([pos.x, pos.y, pos.z])
-    return np.array(coords, dtype=np.float32)
+    return mol.GetConformer(0).GetPositions().astype(np.float32)
 
 
-def extract_ligand_data(mol_path: Path) -> Dict:
-    '''
-    Extracts comprehensive static data from a ligand file.
-    Returns a dictionary with atoms, bonds, coordinates, and metadata.
-    '''
-    # Molecule names in PLIDER: N.{chain}.sdf
+def extract_ligand_data(mol_path: Path) -> Optional[Dict]:
+    mol_path = Path(mol_path)
     chain = mol_path.stem.split('.')[-1].upper()
 
     mol = get_rdkit_mol(mol_path)
     if mol is None:
-        print(f"Failed to create RDKit molecule from {mol_path}")
         return None
-    
+
+    mol = Chem.RemoveHs(mol)
+    if mol.GetNumConformers() > 0:
+        Chem.AssignStereochemistryFrom3D(mol)
+
     canonical_ranks = AllChem.CanonicalRankAtoms(mol)
-    mapping = {i: str(canonical_ranks[i]+1) for i in range(mol.GetNumAtoms())}
+    mapping = {i: str(canonical_ranks[i] + 1) for i in range(mol.GetNumAtoms())}
     mol_ctx = compute_mol_context(mol)
-    atoms = [extract_atom_data(atom, f'{atom.GetSymbol().upper()}{mapping[atom.GetIdx()]}', mol_ctx=mol_ctx)
-             for atom in mol.GetAtoms()]
-
+    atoms = [
+        extract_atom_data(atom, f'{atom.GetSymbol().upper()}{mapping[atom.GetIdx()]}', mol_ctx=mol_ctx)
+        for atom in mol.GetAtoms()
+    ]
     bonds = [extract_bond_data(bond) for bond in mol.GetBonds()]
-
     coords = extract_coordinates(mol)
 
-    data = {
+    return {
         'chain': chain,
         'smiles': Chem.MolToSmiles(mol, canonical=True),
         'atoms': atoms,
@@ -666,24 +866,12 @@ def extract_ligand_data(mol_path: Path) -> Dict:
         '_mol': mol,
     }
 
-    return data
 
+### Torsion & Chirality Index Computation ###
 
-### Torsion Index Computation ###
 
 def get_chiral_atom_indices(mol) -> np.ndarray:
-    '''
-    Improper-dihedral quadruples encoding each tetrahedral stereocentre.
-
-    Returns [K, 5] of (a0, a1, a2, centre, is_r) in the SAME atom order as the
-    input mol.  a0..a2 are the three highest-CIP-rank substituents, so the SIGN
-    of the dihedral over (a0, a1, a2, centre) encodes R vs S -- a pseudoscalar,
-    which is the only kind of quantity that can tell enantiomers apart.
-    Four-substituent centres also emit the three drop-one quadruples (order
-    reversed on even skips to preserve orientation) for redundancy.
-
-    Consumed by ChiralAtomLoss via the inference-time guidance.
-    '''
+    """Improper-dihedral quadruples ``[K, 5]`` ``(a0, a1, a2, centre, is_r)``."""
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True, flagPossibleStereoCenters=True)
     if not all(a.HasProp('_CIPRank') for a in mol.GetAtoms()):
         return np.empty((0, 5), dtype=np.int64)
@@ -695,7 +883,8 @@ def get_chiral_atom_indices(mol) -> np.ndarray:
             continue
         nbrs = sorted(
             ((n.GetIdx(), int(n.GetProp('_CIPRank'))) for n in centre.GetNeighbors()),
-            key=lambda x: x[1], reverse=True,
+            key=lambda x: x[1],
+            reverse=True,
         )
         if not 3 <= len(nbrs) <= 4:
             continue
@@ -713,14 +902,7 @@ def get_chiral_atom_indices(mol) -> np.ndarray:
     return np.asarray(out, dtype=np.int64)
 
 
-def get_sp2_torsion_indices(
-    atoms: List[Dict],
-    bonds: List[Dict]
-) -> np.ndarray:
-    '''
-    For pre-computing torsion indices for planar torsions
-    '''
-    
+def get_sp2_torsion_indices(atoms: List[Dict], bonds: List[Dict]) -> np.ndarray:
     hybridization = 'SP2'
     num_atoms = len(atoms)
 
@@ -731,29 +913,25 @@ def get_sp2_torsion_indices(
         neighbors[dst].append(src)
 
     target_atoms = [i for i, atom in enumerate(atoms) if atom['hybridization'] == hybridization]
+    target_set = set(target_atoms)
 
     torsions = []
     seen_bonds = set()
 
     for b in target_atoms:
         for c in neighbors[b]:
-            if c not in target_atoms:
+            if c not in target_set:
                 continue
-
-            # Avoid duplicate bonds (only process each bond once)
             bond_key = (min(b, c), max(b, c))
             if bond_key in seen_bonds:
                 continue
             seen_bonds.add(bond_key)
 
-            # Get neighbors of b (excluding c) and neighbors of c (excluding b)
             a_candidates = [n for n in neighbors[b] if n != c]
             d_candidates = [n for n in neighbors[c] if n != b]
-
-            # Create all valid (a, b, c, d) combinations
             for a in a_candidates:
                 for d in d_candidates:
-                    if a != d:  # Avoid degenerate torsion
+                    if a != d:
                         torsions.append([a, b, c, d])
 
     if torsions:
@@ -761,42 +939,22 @@ def get_sp2_torsion_indices(
     return np.empty((0, 4), dtype=np.int32)
 
 
-def get_all_torsion_indices(
-    atoms: List[Dict],
-    bonds: List[Dict]
-) -> Dict[str, np.ndarray]:
-    '''
-    Compute torsion indices for all rotatable bond types.
-
-    Returns a dictionary with:
-        - 'sp2_sp2': Torsions across SP2-SP2 bonds (should be planar)
-        - 'sp3_sp3': Torsions across SP3-SP3 bonds (rotatable)
-        - 'sp2_sp3': Torsions across SP2-SP3 bonds (partially restricted)
-
-    Args:
-        atoms: List of atom dictionaries
-        bonds: List of bond dictionaries
-
-    Returns:
-        Dictionary mapping torsion type to [M, 4] array of atom indices
-    '''
+def get_all_torsion_indices(atoms: List[Dict], bonds: List[Dict]) -> Dict[str, np.ndarray]:
     num_atoms = len(atoms)
-
     neighbors = {i: [] for i in range(num_atoms)}
     for bond in bonds:
         src, dst = bond['begin_atom_idx'], bond['end_atom_idx']
         neighbors[src].append(dst)
         neighbors[dst].append(src)
 
-    sp2_atoms = set(i for i, a in enumerate(atoms) if a['hybridization'] == 'SP2')
-    sp3_atoms = set(i for i, a in enumerate(atoms) if a['hybridization'] == 'SP3')
+    sp2_atoms = {i for i, a in enumerate(atoms) if a['hybridization'] == 'SP2'}
+    sp3_atoms = {i for i, a in enumerate(atoms) if a['hybridization'] == 'SP3'}
 
     torsions = {'sp2_sp2': [], 'sp3_sp3': [], 'sp2_sp3': []}
     seen_bonds = set()
 
     for bond in bonds:
         b, c = bond['begin_atom_idx'], bond['end_atom_idx']
-
         bond_key = (min(b, c), max(b, c))
         if bond_key in seen_bonds:
             continue
@@ -812,11 +970,10 @@ def get_all_torsion_indices(
         elif (b_sp2 and c_sp3) or (b_sp3 and c_sp2):
             torsion_type = 'sp2_sp3'
         else:
-            continue  # Skip other hybridization combinations
+            continue
 
         a_candidates = [n for n in neighbors[b] if n != c]
         d_candidates = [n for n in neighbors[c] if n != b]
-
         for a in a_candidates:
             for d in d_candidates:
                 if a != d:
@@ -828,121 +985,85 @@ def get_all_torsion_indices(
     }
 
 
-### For complex data generation(Data prep for training) ###
+### Complex pocket & ligand selection ###
+
 
 def is_adjacent(conf_1: np.ndarray, conf_2: np.ndarray, distance_threshold: float = 5.0):
-    '''
-    Checks if any atom in conf_1 is within distance_threshold of any atom in conf_2.
-    Accepts arrays of different shapes:
-        - conf_1: [N, 3] or [3,] (single point)
-        - conf_2: [M, 3] or [3,] (single point)
-    '''
     conf_1 = np.atleast_2d(conf_1)
     conf_2 = np.atleast_2d(conf_2)
-    
-    # Using broadcasting: conf_1[:, None, :] - conf_2[None, :, :] -> [N, M, 3]
     diff = conf_1[:, None, :] - conf_2[None, :, :]
     dist = np.linalg.norm(diff, axis=2)
-    
     return np.any(dist < distance_threshold)
 
+
 def is_clash(conf_1: np.ndarray, conf_2: np.ndarray, clash_threshold: float = 1.0):
-    '''
-    Checks if any atom in conf_1 is within clash_threshold of any atom in conf_2.
-    Accepts arrays of different shapes:
-        - conf_1: [N, 3] or [3,] (single point)
-        - conf_2: [M, 3] or [3,] (single point)
-    '''
     conf_1 = np.atleast_2d(conf_1)
     conf_2 = np.atleast_2d(conf_2)
-    
-    # Using broadcasting: conf_1[:, None, :] - conf_2[None, :, :] -> [N, M, 3]
     diff = conf_1[:, None, :] - conf_2[None, :, :]
     dist = np.linalg.norm(diff, axis=2)
-    
     return np.any(dist < clash_threshold)
 
 
-def get_valid_ligands(mol_data_list: List[Dict], clash_threshold: float = 1.0, distance_threshold: float = 4.0):
-    '''
-    Find valid ligands using propagating adjacency search.
-
-    Algorithm:
-        1. Sort ligands by number of atoms (descending)
-        2. Start with largest ligand as the seed
-        3. Iteratively find ligands adjacent to current valid set
-        4. Stack coordinates of valid ligands and repeat until no new ligands found
-
-    Args:
-        mol_data_list: List of parsed ligand data dictionaries
-        clash_threshold: Distance cutoff for clash check
-        distance_threshold: Distance cutoff for adjacency check
-
-    Returns:
-        List of valid ligand data dictionaries
-    '''
-    if len(mol_data_list) == 0:
-        return []
-
-    if len(mol_data_list) == 1:
-        return mol_data_list
+def get_valid_ligands(
+    mol_data_list: List[Dict],
+    clash_threshold: float = 1.0,
+    distance_threshold: float = 4.0,
+):
+    if len(mol_data_list) <= 1:
+        return list(mol_data_list)
 
     sorted_ligands = sorted(mol_data_list, key=lambda x: len(x['atoms']), reverse=True)
-
-    # Initialize with largest ligand as seed
     valid_ligands = [sorted_ligands[0]]
     valid_coords = sorted_ligands[0]['coords'].copy()
-    remaining = sorted_ligands[1:]
+    remaining = list(sorted_ligands[1:])
 
-    # Propagate until no new ligands found
     changed = True
     while changed and remaining:
         changed = False
-
+        still_remaining = []
         for ligand_data in remaining:
-            if is_adjacent(valid_coords, ligand_data['coords'], distance_threshold)\
-                and not is_clash(valid_coords, ligand_data['coords'], clash_threshold):
+            if (
+                is_adjacent(valid_coords, ligand_data['coords'], distance_threshold)
+                and not is_clash(valid_coords, ligand_data['coords'], clash_threshold)
+            ):
                 valid_ligands.append(ligand_data)
                 valid_coords = np.vstack([valid_coords, ligand_data['coords']])
                 changed = True
             else:
-                continue
+                still_remaining.append(ligand_data)
+        remaining = still_remaining
 
     return valid_ligands
 
-def get_pocket_residues(protein_data: Dict, ligand_data: List[Dict],
-                        pocket_cutoff: float = 5.0, clash_cutoff: float = 0.1):
-    """Include residue if any atom is within `pocket_cutoff` Å of any ligand atom.
-    Drop residue if any of its atoms collides (< `clash_cutoff` Å) with any ligand
-    atom — these are metal cofactors / covalent ligand atoms duplicated in both
-    pocket and ligand records, which would produce cdist NaN gradients during
-    training (∂‖x−y‖/∂x = (x−y)/‖x−y‖ is undefined at coincidence).
+
+def get_pocket_residues(
+    protein_data: Dict,
+    ligand_data: List[Dict],
+    pocket_cutoff: float = 5.0,
+    clash_cutoff: float = 0.1,
+):
+    """Include residue if any heavy atom is within ``pocket_cutoff`` A of any ligand atom.
+
+    Drops residues that collide (``< clash_cutoff`` A) with any ligand atom.
     """
     total_coords = np.concatenate([lig['coords'] for lig in ligand_data], axis=0)
-
     pocket_data, sequence_data = {}, {}
 
     for chain_id, chain_data in protein_data.items():
         per_chain_pocket_residues = []
-
         for res_key, res_data in chain_data.items():
-            # Skip metadata keys: (None, 'sequence'), (None, 'resid_to_seq_idx')
             if res_key[0] is None:
                 if res_key[1] == 'sequence':
                     sequence_data[chain_id] = res_data
                 continue
 
-            # Reject residue if any atom collides with a ligand atom — must be
-            # checked against the whole residue, not just the contact atom.
+            if not res_data['atoms']:
+                continue
             res_atom_coords = np.array([atom['coords'] for atom in res_data['atoms']])
             if is_clash(res_atom_coords, total_coords, clash_cutoff):
                 continue
-
-            # Include residue if any atom is within pocket cutoff of any ligand atom
-            for atom in res_data['atoms']:
-                if is_adjacent(total_coords, atom['coords'], pocket_cutoff):
-                    per_chain_pocket_residues.append(res_data)
-                    break  # Break for the residue loop
+            if is_adjacent(total_coords, res_atom_coords, pocket_cutoff):
+                per_chain_pocket_residues.append(res_data)
 
         pocket_data[chain_id] = per_chain_pocket_residues
 
@@ -950,84 +1071,72 @@ def get_pocket_residues(protein_data: Dict, ligand_data: List[Dict],
 
 
 def load_aa_reference(resname: str) -> Optional[Dict]:
-    '''
-    Load amino acid reference data from npz file and convert to a regular dict.
-    Returns UNK if resname is non-standard
-    '''
-    if resname not in STD_AA_ATOMS:
-        print(f"Non-standard residue: {resname}, falling back to UNK")
-        ref_path = Path(f'./.refs/UNK.npz')
-    else:
-        ref_path = Path(f'./.refs/{resname}.npz')
-        
-    if not ref_path.exists():
-        # Lazy import to avoid circular dependency
-        from .reference import generate_aa_reference_data
-        generate_aa_reference_data(resname)
+    """Load amino-acid reference template dict (falling back to UNK for non-standard residues)."""
+    target_code = resname if resname in STD_AA_ATOMS else 'UNK'
+    if target_code not in _AA_REF_CACHE:
+        try:
+            ref_path = _resolve_aa_npz_path(target_code)
+            with np.load(ref_path, allow_pickle=True) as npz_data:
+                aa_data = {}
+                for key in npz_data.files:
+                    val = npz_data[key]
+                    if isinstance(val, np.ndarray) and val.ndim == 0:
+                        aa_data[key] = val.item()
+                    elif isinstance(val, np.ndarray) and val.dtype == object:
+                        aa_data[key] = val.tolist()
+                    else:
+                        aa_data[key] = val.copy() if isinstance(val, np.ndarray) else val
+            _AA_REF_CACHE[target_code] = aa_data
+        except Exception as e:
+            print(f"Failed to load reference data for {resname}: {e}")
+            return None
 
-    try:
-        npz_data = np.load(ref_path, allow_pickle=True)
-        # Convert NpzFile to regular dict, handling 0-d arrays
-        aa_data = {}
-        for key in npz_data.files:
-            val = npz_data[key]
-            if isinstance(val, np.ndarray) and val.ndim == 0:
-                aa_data[key] = val.item()
-            else:
-                aa_data[key] = val
-        return aa_data
-    
-    except Exception as e:
-        print(f"Failed to load reference data for {resname}: {e}")
-        return None
+    cached = _AA_REF_CACHE[target_code]
+    return {
+        k: (v.copy() if isinstance(v, np.ndarray) else list(v) if isinstance(v, list) else v)
+        for k, v in cached.items()
+    }
+
 
 def overwrite_coords_on_reference_data(pocket_data: Dict):
-
     pocket_residues = {}
     for chain_id, residues in pocket_data.items():
         per_chain_data = {}
 
         for residue in residues:
-            per_residue_temp_data = {}
-
             resname = residue['resname']
             resnum = residue['resnum']
             entity_id = residue['entity_id']
 
-            # Load reference data (handles non-standard residues gracefully)
             aa_data = load_aa_reference(resname)
             if aa_data is None:
                 continue
-            
-            if resname not in STD_AA_ATOMS:
-                atom_orders = NONSTD_AA_ATOMS['UNK']
-            else:
-                atom_orders = STD_AA_ATOMS[resname]
 
-            for atom_data in residue['atoms']:
-                per_residue_temp_data[atom_data['name']] = atom_data['coords']
+            atom_orders = STD_AA_ATOMS[resname] if resname in STD_AA_ATOMS else NONSTD_AA_ATOMS['UNK']
+            per_residue_temp_data = {
+                atom_data['name']: atom_data['coords']
+                for atom_data in residue['atoms']
+            }
 
-            # Iterate through atom_orders and add missing atoms with [0, 0, 0]
             missing_masks = np.zeros(len(atom_orders), dtype=bool)
+            ordered_coords = []
             for i, atom_order in enumerate(atom_orders):
-                if atom_order not in per_residue_temp_data:
+                if atom_order in per_residue_temp_data:
+                    ordered_coords.append(per_residue_temp_data[atom_order])
+                else:
                     missing_masks[i] = True
-                    per_residue_temp_data[atom_order] = [0, 0, 0]
+                    ordered_coords.append([0.0, 0.0, 0.0])
 
-            # Drop additional atoms that don't exist in atom_orders
-            per_residue_temp_data = {k: v for k, v in per_residue_temp_data.items() if k in atom_orders}
-
-            per_residue_temp_data = [per_residue_temp_data[atom_order] for atom_order in atom_orders]
-
-            # Create new residue data with both ref_coords and pocket coords
             pocket_residue_key = (resname, resnum, entity_id)
-            new_aa_data = aa_data.copy()  # Now works since aa_data is a regular dict
-            new_aa_data['coords'] = np.array(per_residue_temp_data)
+            new_aa_data = aa_data.copy()
+            new_aa_data['coords'] = np.array(ordered_coords, dtype=np.float32)
             new_aa_data['missing_masks'] = missing_masks
             if 'pdb_resnum' in residue:
                 new_aa_data['pdb_resnum'] = residue['pdb_resnum']
             if 'pdb_icode' in residue:
                 new_aa_data['pdb_icode'] = residue['pdb_icode']
+            if 'auth_chain_id' in residue:
+                new_aa_data['auth_chain_id'] = residue['auth_chain_id']
             per_chain_data[pocket_residue_key] = new_aa_data
 
         pocket_residues[chain_id] = per_chain_data

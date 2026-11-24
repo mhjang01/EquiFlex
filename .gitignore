@@ -13,23 +13,26 @@ venv/
 # uv
 .uv/
 
-# training artifacts
+# training & inference artifacts
 checkpoints/
 lightning_logs/
 wandb/
 logs/
 outputs/
 inference_output/
+hts_output/
 /.refs/
+src/equiflex/prep/.refs/*.npz
 
 # archives
 *.tar.gz
 *.tar.bz2
+*.zip
 
 # notebooks
 .ipynb_checkpoints/
 
-# large data — keep only the bundled demo system's inputs
+# large data — keep only the bundled demo system's inputs & precomputed features
 data/*
 !data/5SAK_ZRY/
 data/5SAK_ZRY/*
@@ -42,6 +45,7 @@ data/posebusters/*
 # generated inference outputs (regenerable) stay untracked
 data/5SAK_ZRY/sample_*/
 data/5SAK_ZRY/results.pt
+data/5SAK_ZRY/summary.md
 data/stats.jsonl
 
 # OS/editor
@@ -49,8 +53,7 @@ data/stats.jsonl
 .vscode/
 .idea/
 
-# TPD benchmark: keep the manifest, metadata and run scripts; inputs and
-# generated poses are regenerable from ~/workspace/boltz-tpd
+# TPD benchmark
 tpd/*
 !tpd/benchmark.yaml
 !tpd/records.tsv
@@ -58,30 +61,20 @@ tpd/*
 !tpd/run_tpd_redock.sh
 !tpd/tpd_redock.sbatch
 
-# local scratch runs (private checkpoint paths)
+# local scratch runs, singularity images, baselines
 pb_test/
-
-# singularity images
 *.sif
-
-# mirrored from ~/workspace/flex so equiflex does not depend on that tree;
-# kept on disk, not in git (baseline CSVs + raw benchmark inputs)
 comparison/
 
-# plinder system dirs are bulk data; the splits_*.csv manifests beside them stay trackable
-data_v2_plinder/train/
-data_v2_plinder/val/
-data_v2_plinder/test/
+# plinder: keep only public split & exclusion manifests; bulk data/caches stay local
+data_v2_plinder/*
+!data_v2_plinder/splits.csv
+!data_v2_plinder/exclusion.txt
 
-data_v2_plinder/trainval/
-
-# ---------------------------------------------------------------------------
-# Not published: bulk benchmark/screen trees and unpublished manuscript work.
-# All of these are regenerable from the scripts in this repo plus the public
-# benchmark sources; together they are ~557 GB, so they must never be staged.
-# ---------------------------------------------------------------------------
+# unpublished local benchmarks, manuscript drafts, local test/analysis scripts
 dekois/
 crossdock/
+casp17/
 screen_a2a/
 screen_cb1_chembl/
 screen_cb1_export/
@@ -89,23 +82,19 @@ screen_kinase/
 equiscore/
 rtmscore/
 paper/
-
-# frozen pre-v10 source snapshot: kept on disk for reproducing older
-# checkpoints, deliberately not published
 artifacts/
-
-# agent/session state
 .omc/
+tests/
+scripts/dream/
+scripts/compare_pmf_published_dekois.py
+scripts/compute_dekois_equiflex_curves.py
+scripts/eval_retrained_pmf_mdn.py
+scripts/extract_hts_qchem.py
+scripts/plot_dekois_*.py
+PLAN_7A_POCKET.md
+pmf_mdn_summary.tex
 
-# vendored ligand libraries
-*.zip
-
-# Only the released checkpoint is tracked; training checkpoints and
-# superseded releases stay local.
+# Released checkpoints (Git LFS); training/intermediate checkpoints stay local
 weights/*
 !weights/weights.ckpt
-
-# local prep/QC run logs and superseded split backups
-data_v2_plinder/prep_logs/
-data_v2_plinder/splits.csv.bak*
-data_v2_plinder/splits.csv.pre*
+!weights/pmf_mdn.pt

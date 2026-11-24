@@ -68,15 +68,11 @@ def main():
         data_dir=config.data.data_dir,
         batch_size=config.data.batch_size,
         num_workers=config.data.num_workers,
-        val_ratio=config.data.val_ratio,
-        seed=config.training.seed,
-        log_dir=config.logging.checkpoint_dir,
         val_batches=config.data.val_batches,
         split_csv=config.data.split_csv,
-        split_dir=getattr(config.data, 'split_dir', None),
         preload=preload_data,
-        systems_per_batch=getattr(config.data, 'systems_per_batch', 1),
-        pad_systems=getattr(config.data, 'pad_systems', True),
+        systems_per_batch=config.data.systems_per_batch,
+        pad_systems=config.data.pad_systems,
     )
 
     test_loader = None
@@ -111,9 +107,9 @@ def main():
     print(f'Optimizer: {config.optimizer.optimizer_type}')
     lo = config.loss
     print(f'Physics: warmup {config.training.phys_loss_warmup_steps} steps, unrolls {lo.num_unrolls}, '
-          f'weights bond {lo.bond_length_weight}/{lo.bond_angle_weight} vdw {lo.vdw_weight}/{lo.vdw_active_weight}/'
-          f'{lo.vdw_max_weight} form {getattr(lo, "vdw_form", "mean")} buffer {lo.vdw_buffer} rr {getattr(lo, "vdw_rec_rec_ratio", "-")} '
-          f'hbond {getattr(lo, "hbond_weight", 0)}@{getattr(lo, "hbond_native_cutoff", 3.5)} torsion {lo.torsion_weight} chiral {getattr(lo, "chiral_weight", 0)}')
+          f'weights bond {lo.bond_length_weight}/{lo.bond_angle_weight} vdw {lo.vdw_weight} '
+          f'buffer {lo.vdw_buffer} rr {lo.vdw_rec_rec_ratio} '
+          f'hbond {lo.hbond_weight}@{lo.hbond_native_cutoff} torsion {lo.torsion_weight} chiral {lo.chiral_weight}')
     print(f'Precision: {config.training.precision}')
     print(f'Seed: {config.training.seed}')
 

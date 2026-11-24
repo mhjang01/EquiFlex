@@ -20,8 +20,10 @@ logger = logging.getLogger(__name__)
 
 try:
     from equiflex.prep.const import STD_AA_ATOMS, NONSTD_AA_ATOMS, PROTEIN_ATOM_NAMES, ELEMENT_VOCAB
+    from equiflex.prep.parse import read_structure_sanitised, resolve_structure_altlocs
 except ImportError:
     from ..prep.const import STD_AA_ATOMS, NONSTD_AA_ATOMS, PROTEIN_ATOM_NAMES, ELEMENT_VOCAB
+    from ..prep.parse import read_structure_sanitised, resolve_structure_altlocs
 
 
 # Protein file discovery
@@ -186,56 +188,7 @@ def _build_pocket_gemmi(
     return st
 
 
-def _read_structure_sanitised(path_str: str) -> 'gemmi.Structure':
-    """``gemmi.read_structure`` with junk PDB segIDs stripped first.
-
-    Columns 67-76 of a PDB ATOM record are the segment identifier, and gemmi
-    folds the segment into residue identity.  Five DEKOIS2.0 receptors (ache,
-    adrb2, cdk2, fgfr1, pparg) carry a per-atom *partial charge* in that field
-    instead -- a different value for every atom:
-
-        ATOM   1148  N   TRP A 105   -8.966  15.224  57.388  1.00 57.53   .346 N
-                                                                          ^^^^ cols 67-76
-
-    So every atom becomes its own single-atom residue (adrb2: 4352 residues for
-    7134 atoms).  ``remove_alternative_conformations()`` then sees a run of
-    residues sharing seqid and name, treats them as alternates of one residue
-    and keeps only the first -- collapsing adrb2 to 439 residues of 1 atom each,
-    all named ``N``.  Both ``write_complex_cif`` and ``write_protein_pdb`` go
-    through this template, so the predicted complex and the receptor handed to
-    smina were destroyed together, silently.
-
-    Blank the field before parsing, but only where it looks like a number: a
-    real segID is an alphanumeric label, so requiring a '.' leaves genuine
-    multi-segment files alone.
-    """
-    import gemmi
-
-    path = Path(path_str)
-    if path.suffix.lower() not in ('.pdb', '.ent'):
-        return gemmi.read_structure(path_str)
-
-    text = path.read_text()
-    lines = text.splitlines(keepends=True)
-    n_fixed = 0
-    for i, line in enumerate(lines):
-        if not line.startswith(('ATOM  ', 'HETATM')) or len(line) < 76:
-            continue
-        seg = line[66:76]
-        if seg.strip() and '.' in seg:
-            lines[i] = line[:66] + ' ' * 10 + line[76:]
-            n_fixed += 1
-    if not n_fixed:
-        return gemmi.read_structure(path_str)
-
-    logger.warning(
-        'receptor %s: stripped a numeric per-atom value from PDB segID columns '
-        '67-76 on %d atoms; left in place it shatters every residue',
-        path.name, n_fixed,
-    )
-    st = gemmi.read_pdb_string(''.join(lines))
-    st.setup_entities()
-    return st
+_read_structure_sanitised = read_structure_sanitised
 
 
 @functools.lru_cache(maxsize=8)
@@ -253,13 +206,8 @@ def _protein_template(path_str: str, mtime: float, size: int) -> 'gemmi.Structur
     import gemmi
 
     source_st = _read_structure_sanitised(path_str)
-    # Keep one conformer per atom.  prep.parse already drops altlocs when
-    # featurising (ExcludeFlags.altloc), so without this the written receptor
-    # disagrees with what the model was conditioned on: the residue arrives with
-    # both conformers merged (MET363 in 5TGZ becomes a 16-atom methionine),
-    # which Vina scores twice and RDKit refuses to sanitise — silently dropping
-    # the whole residue from the torch scorer.
-    source_st.remove_alternative_conformations()
+    # Keep the highest-occupancy conformer per residue, matching prep.parse.
+    resolve_structure_altlocs(source_st)
     st = gemmi.Structure()
     st.name = source_st.name
     st.cell = source_st.cell
@@ -395,6 +343,83 @@ def _build_full_protein_gemmi(
 
     st.remove_hydrogens()
     return st
+
+
+def pocket_overlay_plan(
+    protein_path: Union[str, Path],
+    pocket_feats: Dict,
+) -> Tuple[List[Tuple[str, str, int, str, str]], np.ndarray]:
+    """Which receptor atoms carry sampled coordinates, and where to read them.
+
+    ``_build_full_protein_gemmi`` copies the amino-acid-only receptor and overwrites
+    the pocket residues' atoms with ``rec_coords + backbone_com``; everything else
+    keeps its crystallographic position.  This returns exactly the atoms it would
+    overwrite, with the keys ``complex.cif`` carries for them, so a downstream
+    consumer can rebuild the same receptor without the CIF:
+
+    * ``rows``: ``(chain, resname, resseq, icode, atom_name)`` per overlaid atom,
+      chain = ``chain.name`` (auth_asym_id), resseq = auth_seq_id, icode stripped.
+    * ``idx``: index of each of those atoms in ``rec_coords`` (axis -2).
+    """
+    protein_path = Path(protein_path)
+    stat = protein_path.stat()
+    st = _protein_template(str(protein_path), stat.st_mtime, stat.st_size)
+    model = st[0]
+
+    residue_keys = pocket_feats['residue_keys']
+    n_atoms_per_residue = pocket_feats['n_atoms_per_residue']
+    missing_mask = pocket_feats['missing_mask']
+    if isinstance(missing_mask, torch.Tensor):
+        missing_mask = missing_mask.numpy()
+
+    raw_overlay = pocket_feats.get('overlay_residue_keys')
+    model_chain_names = [chain.name for chain in model]
+    case_sensitive = len({c.upper() for c in model_chain_names}) != len(set(model_chain_names))
+
+    def _norm_cid(cid: str) -> str:
+        return str(cid) if case_sensitive else str(cid).upper()
+
+    if not raw_overlay or len(raw_overlay) != len(residue_keys):
+        overlay_keys = [
+            (str(cid), str(rn).upper(), int(rnum), '')
+            for (cid, rn, rnum, _eid) in residue_keys
+        ]
+    else:
+        overlay_keys = raw_overlay
+
+    pocket_lookup: Dict[Tuple[str, str, int, str], Tuple[int, int]] = {}
+    atom_offset = 0
+    for res_idx, (chain_id, resname, struct_num, icode) in enumerate(overlay_keys):
+        n_atoms = n_atoms_per_residue[res_idx]
+        pocket_lookup[(_norm_cid(chain_id), str(resname).upper(),
+                       int(struct_num), icode or '')] = (atom_offset, res_idx)
+        atom_offset += n_atoms
+
+    rows: List[Tuple[str, str, int, str, str]] = []
+    idx: List[int] = []
+    for chain in model:
+        cid = _norm_cid(chain.name)
+        for residue in chain:
+            ricode = residue.seqid.icode.strip() if residue.seqid.icode else ''
+            key = (cid, residue.name.upper(), residue.seqid.num, ricode)
+            if key not in pocket_lookup:
+                continue
+            base_offset, res_idx = pocket_lookup[key]
+            n_atoms = n_atoms_per_residue[res_idx]
+            atom_names = STD_AA_ATOMS.get(
+                residue.name,
+                NONSTD_AA_ATOMS.get(residue.name, NONSTD_AA_ATOMS.get('UNK', ['N', 'CA', 'C', 'O', 'CB'])),
+            )
+            for i, aname in enumerate(atom_names[:n_atoms]):
+                gi = base_offset + i
+                if missing_mask[gi]:
+                    continue
+                atom = residue.find_atom(aname, '\0')
+                if atom is None or atom.element.name == 'H':
+                    continue
+                rows.append((chain.name, residue.name, int(residue.seqid.num), ricode, aname))
+                idx.append(gi)
+    return rows, np.asarray(idx, dtype=np.int64)
 
 
 # Ligand mol reconstruction  (RDKit)
@@ -616,17 +641,10 @@ def write_protein_pdb(
     output_path: Union[str, Path],
     protein_path: Optional[Union[str, Path]] = None,
 ) -> Path:
-    """Write the sampled receptor alone as PDB — the file Vina actually needs.
+    """Write the sampled receptor alone as PDB for per-pose receptor scoring.
 
-    Equivalent to ``write_complex_cif`` followed by
-    ``inference.vina_scoring.extract_protein_pdb``, without the mmCIF round
-    trip: scoring a pose only needs the receptor, and re-reading a 400 kB
-    complex just to pull the protein back out costs more than writing it once.
-    Pocket residues carry *rec_coords*; the rest stay crystallographic.
-
-    Trimming this to a shell around the ligand reproduces the score exactly
-    (Vina's terms vanish beyond 8 A) but measured slower: the cost here is
-    per-file latency on the shared filesystem, not the byte count.
+    Avoids an mmCIF round-trip when scoring poses with GenScore: pocket residues
+    carry *rec_coords* while the remaining receptor stays crystallographic.
     """
     import gemmi
 
@@ -640,6 +658,40 @@ def write_protein_pdb(
 
     st.write_pdb(str(output_path))
     return output_path
+
+
+def extract_protein_pdb(
+    complex_path: Union[str, Path],
+    out_pdb: Union[str, Path],
+    setup_entities: bool = False,
+) -> bool:
+    """Write the amino-acid residues of a predicted ``complex.cif`` as PDB.
+
+    Rebuilds the receptor from the pose's own complex file so the sampled side
+    chains — not the input receptor — are what gets scored. Returns ``False``
+    if the structure contains no amino-acid residues.
+    """
+    import gemmi
+
+    source = gemmi.read_structure(str(complex_path))
+    protein = gemmi.Structure()
+    protein.name = source.name
+    protein.add_model(gemmi.Model("1"))
+    for source_chain in source[0]:
+        chain = gemmi.Chain(source_chain.name)
+        for residue in source_chain:
+            info = gemmi.find_tabulated_residue(residue.name)
+            if info and info.is_amino_acid():
+                chain.add_residue(residue)
+        if len(chain):
+            protein[0].add_chain(chain)
+    if not len(protein[0]):
+        return False
+    if setup_entities:
+        protein.setup_entities()
+    Path(out_pdb).parent.mkdir(parents=True, exist_ok=True)
+    protein.write_pdb(str(out_pdb))
+    return True
 
 
 def write_complex_trajectory_cif(
@@ -887,8 +939,9 @@ def _build_ligand_mol_from_source_data(
         if mol is not None and mol.GetNumAtoms() == len(atoms):
             coord_order = _stored_atom_order_for_mol(mol, ligand_data)
             if coord_order is None:
-                coord_order = list(range(mol.GetNumAtoms()))
-            kekulize_on_write = True
+                mol = None
+            else:
+                kekulize_on_write = True
         elif mol is not None:
             logger.warning(
                 "SMILES atom count %s != stored ligand atom count %s; "
@@ -1036,6 +1089,7 @@ def write_ligand_sdf(
     from rdkit import Chem
 
     output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if isinstance(lig_coords, torch.Tensor):
         lig_coords = lig_coords.detach().cpu()

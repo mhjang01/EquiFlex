@@ -1,13 +1,14 @@
 """
-Loss functions for Flex model training.
+Loss functions for Flex v10 model training and physics guidance.
 
 Includes:
 - Flow matching loss (direct velocity MSE)
 - Modular auxiliary losses on unrolled predictions:
-  - Bond length (flat-bottom potential)
-  - vdW clash (lower-bound on non-bonded distances)
-  - Torsion/planarity (aromatic ring coplanarity)
-- Standalone utilities: smooth LDDT, gramian loss
+  - Bond length & 1-3 bond angle (flat-bottom potentials)
+  - vdW clash (per-ligand-atom hinge penalty)
+  - Native ligand-receptor H-bond contact recovery
+  - Torsion/planarity (sp2 coplanarity)
+  - Chiral stereocentre signed improper dihedral restraint
 """
 
 import torch
@@ -27,8 +28,10 @@ def linear_schedule(t: torch.Tensor) -> torch.Tensor:
 
 
 
-def _load_period_group_to_vdw_radius() -> torch.Tensor:
-    table = torch.zeros((8, 20), dtype=torch.float32)
+def _load_period_group_radius_tables() -> tuple[torch.Tensor, torch.Tensor]:
+    vdw_sum = torch.zeros((8, 20), dtype=torch.float32)
+    coord_sum = torch.zeros((8, 20), dtype=torch.float32)
+    counts = torch.zeros((8, 20), dtype=torch.float32)
     csv_path = Path(__file__).parent.parent / "prep" / "periodictable.csv"
     with csv_path.open(newline="") as f:
         reader = csv.DictReader(f)
@@ -36,21 +39,25 @@ def _load_period_group_to_vdw_radius() -> torch.Tensor:
             period = int(float(row["period"]))
             group = int(float(row["group"]))
             if 1 <= period <= 7 and 1 <= group <= 19:
-                vdw_value = row.get("vdw_radius", "2.0")
-                vdw_radius = float(vdw_value)
-                table[period, group] = vdw_radius
+                vdw_r = float(row.get("vdw_radius", "2.0"))
+                coord_r = float(row.get("coord_radius", row.get("vdw_radius", "2.0")))
+                vdw_sum[period, group] += vdw_r
+                coord_sum[period, group] += coord_r
+                counts[period, group] += 1.0
             else:
                 print(f"Invalid period or group: {period}, {group}")
-    return table
+    denom = counts.clamp(min=1.0)
+    return vdw_sum / denom, coord_sum / denom
 
 
-PERIOD_GROUP_TO_VDW_RADIUS = _load_period_group_to_vdw_radius()
+PERIOD_GROUP_TO_VDW_RADIUS, PERIOD_GROUP_TO_COORD_RADIUS = _load_period_group_radius_tables()
 
-# Per-device copies of the radius table. Without the cache every vdW loss call
+# Per-device copies of the radius tables. Without the cache every vdW loss call
 # issues a host-to-device copy of the table, which is both a per-step cost and a
 # CPU-side op that prevents torch.compile from capturing the energy in a CUDA
 # graph (inference guidance runs the energy at every integration step).
 _VDW_RADIUS_BY_DEVICE: Dict[torch.device, torch.Tensor] = {}
+_COORD_RADIUS_BY_DEVICE: Dict[torch.device, torch.Tensor] = {}
 
 
 def _vdw_radius_table(device: torch.device) -> torch.Tensor:
@@ -61,7 +68,15 @@ def _vdw_radius_table(device: torch.device) -> torch.Tensor:
     return table
 
 
-def _vdw_radius_from_features(atom_feats: torch.Tensor) -> torch.Tensor:
+def _coord_radius_table(device: torch.device) -> torch.Tensor:
+    table = _COORD_RADIUS_BY_DEVICE.get(device)
+    if table is None:
+        table = PERIOD_GROUP_TO_COORD_RADIUS.to(device)
+        _COORD_RADIUS_BY_DEVICE[device] = table
+    return table
+
+
+def _period_group_indices(atom_feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     period_one_hot = atom_feats[..., ATOM_CONTEXT_DIM:ATOM_CONTEXT_DIM + 7]
     group_one_hot = atom_feats[..., ATOM_CONTEXT_DIM + 7:ATOM_CONTEXT_DIM + 7 + 19]
 
@@ -72,9 +87,17 @@ def _vdw_radius_from_features(atom_feats: torch.Tensor) -> torch.Tensor:
 
     period_idx = torch.where(period_valid, period_idx, period_idx.new_zeros(()))
     group_idx = torch.where(group_valid, group_idx, group_idx.new_zeros(()))
+    return period_idx, group_idx
 
-    lookup = _vdw_radius_table(atom_feats.device)
-    return lookup[period_idx, group_idx]
+
+def _vdw_radius_from_features(atom_feats: torch.Tensor) -> torch.Tensor:
+    period_idx, group_idx = _period_group_indices(atom_feats)
+    return _vdw_radius_table(atom_feats.device)[period_idx, group_idx]
+
+
+def _coord_radius_from_features(atom_feats: torch.Tensor) -> torch.Tensor:
+    period_idx, group_idx = _period_group_indices(atom_feats)
+    return _coord_radius_table(atom_feats.device)[period_idx, group_idx]
 
 
 
@@ -156,56 +179,6 @@ def unroll_to_x1(
 
     return {'rec_pred': rec_pred, 'lig_pred': lig_pred}
 
-
-
-def smooth_lddt_loss(
-    pred_coords: torch.Tensor,
-    true_coords: torch.Tensor,
-    mask: torch.Tensor,
-    cutoff: float = 15.0,
-    pred_dists: Optional[torch.Tensor] = None,
-    true_dists: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Smooth LDDT loss. Returns 1 - LDDT per sample [B]."""
-    B, N, _ = pred_coords.shape
-    if pred_dists is None:
-        pred_dists = torch.cdist(pred_coords, pred_coords)
-    if true_dists is None:
-        true_dists = torch.cdist(true_coords, true_coords)
-
-    pair_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
-    pair_mask = pair_mask * (1 - torch.eye(N, device=pred_coords.device))
-    pair_mask = pair_mask * (true_dists < cutoff).float()
-
-    dist_diff = torch.clamp(torch.abs(true_dists - pred_dists), 0.0, cutoff)
-    eps = (
-        F.sigmoid(0.5 - dist_diff) +
-        F.sigmoid(1.0 - dist_diff) +
-        F.sigmoid(2.0 - dist_diff) +
-        F.sigmoid(4.0 - dist_diff)
-    ) / 4.0
-
-    num = (eps * pair_mask).sum(dim=(-1, -2))
-    den = pair_mask.sum(dim=(-1, -2)).clamp(min=1)
-    return 1.0 - num / den
-
-
-def flow_matching_loss_x1(
-    pred_x1: torch.Tensor,
-    x_1: torch.Tensor,
-    t: torch.Tensor,
-    mask: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Flow matching loss with x1 parameterization and 1/(1-t)^2 weighting."""
-    error = pred_x1 - x_1
-    one_minus_t = (1 - t).clamp(min=1e-4)
-    weight = (1.0 / (one_minus_t ** 2)).unsqueeze(-1).unsqueeze(-1)
-
-    if mask is not None:
-        mask = mask.unsqueeze(-1)
-        weighted_squared_error = (error ** 2) * weight * mask
-        return weighted_squared_error.sum() / mask.sum().clamp(min=1) / 3
-    return ((error ** 2) * weight).mean()
 
 
 def flow_matching_loss_direct(
@@ -364,7 +337,29 @@ def _vdw_clash_components(
     pair_mask = pair_mask * triu_mask
 
     atom_vdw = _vdw_radius_from_features(atom_feats)
-    lower_bounds = (atom_vdw.unsqueeze(-1) + atom_vdw.unsqueeze(-2)) * (1.0 - buffer)
+    atom_coord = _coord_radius_from_features(atom_feats)
+    p_oh = atom_feats[..., ATOM_CONTEXT_DIM:ATOM_CONTEXT_DIM + 7]
+    g_oh = atom_feats[..., ATOM_CONTEXT_DIM + 7:ATOM_CONTEXT_DIM + 26]
+    valid = (p_oh.sum(dim=-1) > 0) & (g_oh.sum(dim=-1) > 0)
+    period = p_oh.argmax(dim=-1) + 1
+    group = g_oh.argmax(dim=-1) + 1
+    is_metal = valid & (
+        ((period >= 2) & (group <= 12))
+        | ((group == 13) & (period >= 3))
+        | ((group == 14) & (period >= 5))
+        | ((group == 15) & (period >= 6))
+    )
+    el_idx = atom_feats[..., 38:54].argmax(dim=-1)
+    is_polar = (~is_metal) & (
+        (el_idx == 1) | (el_idx == 2) | (el_idx == 3) | (el_idx == 4)
+        | (el_idx == 5) | (el_idx == 6) | (el_idx == 7) | (el_idx == 8) | (el_idx == 10)
+        | (atom_feats[..., 170] > 0.5)
+    )
+    coord_pair = (is_metal.unsqueeze(-1) & is_polar.unsqueeze(-2)) | (is_polar.unsqueeze(-1) & is_metal.unsqueeze(-2))
+    std_sum = atom_vdw.unsqueeze(-1) + atom_vdw.unsqueeze(-2)
+    coord_sum = atom_coord.unsqueeze(-1) + atom_coord.unsqueeze(-2)
+    radii_sum = torch.where(coord_pair, coord_sum, std_sum)
+    lower_bounds = radii_sum * (1.0 - buffer)
     penetration = F.relu(lower_bounds - pred_dists) * pair_mask
 
     n_pairs = pair_mask.sum(dim=(-1, -2)).clamp(min=1).to(pred_dists.dtype)
@@ -376,37 +371,6 @@ def _vdw_clash_components(
         'n_pairs': n_pairs,
         'n_atoms': n_atoms,
     }
-
-
-class VdWClashLoss(AuxiliaryLoss):
-    """Mean squared vdW penetration over nearby nonbonded pairs.
-
-    linear_onset=True (checkpoints up to equiflex_90m): (p+1)^2 - 1 = p^2 + 2p,
-    a quadratic deep-clash ramp with slope 2 at onset so sub-A clashes are still
-    pushed apart. linear_onset=False (v6/v7 configs): pure p^2, zero gradient at
-    onset, shallow contacts left to the active-count term. Shared with inference
-    guidance, which reads the flag back from the checkpoint's LossConfig.
-    """
-
-    def __init__(
-        self,
-        weight: float = 1.0,
-        buffer: float = 0.10,
-        cutoff: float = 6.0,
-        schedule: Callable = linear_schedule,
-        linear_onset: bool = True,
-    ):
-        super().__init__(weight, schedule)
-        self.buffer = buffer
-        self.cutoff = cutoff
-        self.linear_onset = linear_onset
-
-    def compute(self, ctx):
-        terms = _vdw_clash_components(ctx, self.buffer, self.cutoff)
-        # relu in _vdw_clash_components => non-clashing pairs contribute exactly 0.
-        penetration = terms['penetration']
-        clash = (penetration + 1.0) ** 2 - 1.0 if self.linear_onset else penetration ** 2
-        return clash.sum(dim=(-1, -2)) / terms['n_pairs']
 
 
 class VdWHingeLoss(AuxiliaryLoss):
@@ -519,68 +483,6 @@ class HBondContactLoss(AuxiliaryLoss):
         return torch.where(n_native > 0, loss / n_native.clamp(min=1), loss.new_zeros(B))
 
 
-class VdWActiveClashLoss(AuxiliaryLoss):
-    """Soft active-clash count normalized by valid atoms.
-
-    This complements VdWClashLoss: the mean-pair loss can hide rare clashes in
-    large pockets, while this term grows with the number of violating pairs.
-    """
-
-    def __init__(
-        self,
-        weight: float = 1.0,
-        buffer: float = 0.10,
-        cutoff: float = 6.0,
-        penetration_scale: float = 0.10,
-        schedule: Callable = linear_schedule,
-    ):
-        super().__init__(weight, schedule)
-        self.buffer = buffer
-        self.cutoff = cutoff
-        self.penetration_scale = penetration_scale
-
-    def compute(self, ctx):
-        terms = _vdw_clash_components(ctx, self.buffer, self.cutoff)
-        scale = max(float(self.penetration_scale), 1e-6)
-        soft_active = 1.0 - torch.exp(-((terms['penetration'] / scale) ** 2))
-        soft_active = soft_active * terms['pair_mask']
-        return soft_active.sum(dim=(-1, -2)) / terms['n_atoms']
-
-
-class VdWMaxPenetrationLoss(AuxiliaryLoss):
-    """Soft maximum vdW penetration, squared to match distance-style penalties."""
-
-    def __init__(
-        self,
-        weight: float = 1.0,
-        buffer: float = 0.10,
-        cutoff: float = 6.0,
-        alpha: float = 20.0,
-        schedule: Callable = linear_schedule,
-    ):
-        super().__init__(weight, schedule)
-        self.buffer = buffer
-        self.cutoff = cutoff
-        self.alpha = alpha
-
-    def compute(self, ctx):
-        terms = _vdw_clash_components(ctx, self.buffer, self.cutoff)
-        penetration = terms['penetration']
-        pair_mask = terms['pair_mask'].bool()
-        B = penetration.shape[0]
-        flat_pen = penetration.reshape(B, -1)
-        flat_mask = pair_mask.reshape(B, -1)
-
-        alpha = max(float(self.alpha), 1e-6)
-        masked = flat_pen.masked_fill(~flat_mask, -torch.inf)
-        lse = torch.logsumexp(alpha * masked, dim=-1)
-        # Subtract the all-zero baseline so no-clash structures get exactly zero.
-        baseline = torch.log(terms['n_pairs'])
-        soft_max = ((lse - baseline) / alpha).clamp(min=0.0)
-        soft_max = torch.where(torch.isfinite(soft_max), soft_max, torch.zeros_like(soft_max))
-        return soft_max ** 2
-
-
 class TorsionLoss(AuxiliaryLoss):
     """Planarity loss for aromatic ring torsions."""
 
@@ -616,8 +518,11 @@ class TorsionLoss(AuxiliaryLoss):
         # Signed sin via projection of (n1 x n2) onto b2
         b2_hat = b2 / b2.norm(dim=-1, keepdim=True).clamp(min=1e-8)
         sin_angle = torch.cross(n1, n2, dim=-1).mul(b2_hat).sum(dim=-1) / (n1_norm * n2_norm)
-        # atan2 gives angle from planar; penalize theta^2
-        theta = torch.atan2(sin_angle.abs(), cos_angle.abs())
+        # atan2 gives angle from planar; guard (0, 0) against NaN backward on collinear triples
+        sin_abs = sin_angle.abs()
+        cos_abs = cos_angle.abs()
+        safe_cos = torch.where((sin_abs == 0) & (cos_abs == 0), torch.ones_like(cos_abs), cos_abs)
+        theta = torch.atan2(sin_abs, safe_cos)
         per_torsion_loss = theta ** 2
 
         loss_per_sample = coords.new_zeros(B)
@@ -694,8 +599,12 @@ class ChiralAtomLoss(AuxiliaryLoss):
         cos_angle = (n1 * n2).sum(dim=-1) / (n1_norm * n2_norm)
         b2_hat = b2 / b2.norm(dim=-1, keepdim=True).clamp(min=1e-8)
         sin_angle = torch.cross(n1, n2, dim=-1).mul(b2_hat).sum(dim=-1) / (n1_norm * n2_norm)
-        # atan2, not arccos: keeps the sign and has no gradient singularity at +-1
-        return torch.atan2(sin_angle, cos_angle)
+        # atan2, not arccos: keeps the sign and has no gradient singularity at +-1;
+        # guard (0, 0) against NaN backward on collinear triples.
+        safe_cos = torch.where(
+            (sin_angle == 0) & (cos_angle == 0), torch.ones_like(cos_angle), cos_angle
+        )
+        return torch.atan2(sin_angle, safe_cos)
 
     def compute(self, ctx):
         x_1_pred = ctx['x_1_pred']
@@ -735,54 +644,42 @@ class ChiralAtomLoss(AuxiliaryLoss):
 
 @dataclass
 class LossConfig:
-    """Configuration for loss functions."""
+    """Configuration for v10 loss functions."""
 
     # Unrolling
-    num_unrolls: int = 2
-    # Curriculum: ramp unroll depth 1 -> num_unrolls over training in
-    # num_unrolls equal stages (PBFM-style). The trainer passes the per-step
-    # value into FlexLoss.forward; this flag only documents intent.
+    num_unrolls: int = 1
     unroll_curriculum: bool = False
 
     # Flow
     flow_weight: float = 1.0
 
     # Bond length
-    bond_length_weight: float = 1.0
-    bond_buffer: float = 0.05   # absolute slack (Å) absorb XRD vs RDKit envelope
+    bond_length_weight: float = 10.0
+    bond_buffer: float = 0.05
     bond_huber_cutoff: float = 5.0
 
     # Bond angle (1-3 pairs)
-    bond_angle_weight: float = 0.0
+    bond_angle_weight: float = 10.0
     angle_buffer: float = 0.05
     angle_huber_cutoff: float = 5.0
 
-    # vdW clash
-    vdw_weight: float = 100.0
-    vdw_active_weight: float = 0.0
-    vdw_max_weight: float = 0.0
-    vdw_buffer: float = 0.10
-    vdw_cutoff: float = 6.0   # Å — only pairs closer than this contribute
-    vdw_linear_onset: bool = True   # p^2 + 2p (legacy) vs pure p^2 mean term; see VdWClashLoss
-    # vdw_form 'mean': VdWClashLoss (sum p^2 / n_pairs); 'hinge': VdWHingeLoss,
-    # per-ligand-atom hinge over all pairs with rec-rec at vdw_rec_rec_ratio
-    vdw_form: str = 'mean'
+    # vdW clash (per-ligand-atom hinge penalty)
+    vdw_weight: float = 1.0
+    vdw_buffer: float = 0.20
+    vdw_cutoff: float = 6.0
     vdw_rec_rec_ratio: float = 0.15
 
-    # Native ligand-receptor H-bond contact recovery (HBondContactLoss)
-    hbond_weight: float = 0.0
+    # Native ligand-receptor H-bond contact recovery
+    hbond_weight: float = 0.5
     hbond_native_cutoff: float = 3.5
     hbond_huber_cutoff: float = 1.0
-    vdw_active_scale: float = 0.10  # Å scale where soft active-count term saturates
-    vdw_max_alpha: float = 20.0     # logsumexp sharpness for soft max penetration
 
     # Torsion/planarity
-    torsion_weight: float = 1.0
+    torsion_weight: float = 0.5
 
-    # Ligand stereocentres (ChiralAtomLoss); needs chiral_atom_indices in the
-    # featurised data
-    chiral_weight: float = 0.0
-    chiral_buffer: float = 0.5236   # rad; 30 deg margin from the planar state
+    # Ligand stereocentres
+    chiral_weight: float = 1.0
+    chiral_buffer: float = 0.5236
 
 
 class FlexLoss(nn.Module):
@@ -807,36 +704,21 @@ class FlexLoss(nn.Module):
                 config.bond_angle_weight, config.angle_buffer,
                 config.angle_huber_cutoff, schedule,
             )
-        if config.vdw_weight > 0 and getattr(config, 'vdw_form', 'mean') == 'hinge':
+        if config.vdw_weight > 0:
             self.aux_losses['vdw'] = VdWHingeLoss(
                 config.vdw_weight, config.vdw_buffer, config.vdw_cutoff,
-                getattr(config, 'vdw_rec_rec_ratio', 0.15), schedule,
+                config.vdw_rec_rec_ratio, schedule,
             )
-        elif config.vdw_weight > 0:
-            self.aux_losses['vdw'] = VdWClashLoss(
-                config.vdw_weight, config.vdw_buffer, config.vdw_cutoff,
-                schedule, linear_onset=getattr(config, 'vdw_linear_onset', True),
-            )
-        if config.vdw_active_weight > 0:
-            self.aux_losses['vdw_active'] = VdWActiveClashLoss(
-                config.vdw_active_weight, config.vdw_buffer, config.vdw_cutoff,
-                config.vdw_active_scale, schedule,
-            )
-        if config.vdw_max_weight > 0:
-            self.aux_losses['vdw_max'] = VdWMaxPenetrationLoss(
-                config.vdw_max_weight, config.vdw_buffer, config.vdw_cutoff,
-                config.vdw_max_alpha, schedule,
-            )
-        if getattr(config, 'hbond_weight', 0.0) > 0:
+        if config.hbond_weight > 0:
             self.aux_losses['hbond'] = HBondContactLoss(
-                config.hbond_weight, getattr(config, 'hbond_native_cutoff', 3.5),
-                getattr(config, 'hbond_huber_cutoff', 1.0), schedule,
+                config.hbond_weight, config.hbond_native_cutoff,
+                config.hbond_huber_cutoff, schedule,
             )
         if config.torsion_weight > 0:
             self.aux_losses['torsion'] = TorsionLoss(
                 config.torsion_weight, schedule,
             )
-        if getattr(config, 'chiral_weight', 0.0) > 0:
+        if config.chiral_weight > 0:
             self.aux_losses['chiral'] = ChiralAtomLoss(
                 config.chiral_weight, config.chiral_buffer, schedule,
             )

@@ -27,6 +27,7 @@ and ``trained_models/<name>.pth``.
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -63,10 +64,11 @@ def _patched_forward(self, data_ligand, data_target):
 
     h_l = self.ligand_model(data_ligand)
     h_t = self.target_model(data_target)
-    h_l_x, l_mask = to_dense_batch(h_l.x, h_l.batch, fill_value=0)
-    h_t_x, t_mask = to_dense_batch(h_t.x, h_t.batch, fill_value=0)
-    h_l_pos, _ = to_dense_batch(h_l.pos, h_l.batch, fill_value=0)
-    h_t_pos, _ = to_dense_batch(h_t.pos, h_t.batch, fill_value=0)
+    batch_size = int(getattr(data_ligand, 'num_graphs', int(h_l.batch.max().item()) + 1))
+    h_l_x, l_mask = to_dense_batch(h_l.x, h_l.batch, fill_value=0, batch_size=batch_size)
+    h_t_x, t_mask = to_dense_batch(h_t.x, h_t.batch, fill_value=0, batch_size=batch_size)
+    h_l_pos, _ = to_dense_batch(h_l.pos, h_l.batch, fill_value=0, batch_size=batch_size)
+    h_t_pos, _ = to_dense_batch(h_t.pos, h_t.batch, fill_value=0, batch_size=batch_size)
     (B, N_l, C_out), N_t = h_l_x.size(), h_t_x.size(1)
     self.B, self.N_l, self.N_t = B, N_l, N_t
 
@@ -165,6 +167,11 @@ def cut_pocket(
         if np.sqrt(((xyz[:, None, :] - lig[None, :, :]) ** 2).sum(-1)).min() <= cutoff:
             kept.extend(res_lines)
 
+    if not kept:
+        raise ValueError(
+            f'no standard pocket residues within {cutoff:g} A of ligand in {Path(receptor_pdb).name}'
+        )
+
     # Close every chain with a TER so no bond is inferred across the break.
     body: List[str] = []
     for i, line in enumerate(kept):
@@ -224,10 +231,12 @@ class GenScoreScorer:
         model = api['GenScore'](mk(41, 10), mk(41, 5), in_channels=128,
                                 hidden_dim=128, n_gaussians=10, dropout_rate=0.15,
                                 dist_threhold=dist_threshold).to(self.device)
-        model.load_state_dict(torch.load(weights, map_location=self.device)['model_state_dict'])
+        model.load_state_dict(
+            torch.load(weights, map_location=self.device, weights_only=False)['model_state_dict']
+        )
         model.eval()
         self.model = model
-        self._pocket_graphs: Dict[Tuple[str, int], object] = {}
+        self._pocket_graphs: Dict[Tuple[str, int, str], object] = {}
         self._pocket_cache = pocket_cache
         self.dropped_residues: Dict[str, int] = {}
         # Why a pose scored None, keyed by its receptor path. A silent None here
@@ -270,7 +279,9 @@ class GenScoreScorer:
         control, or several ligands against one fixed structure.
         """
         receptor_pdb = Path(receptor_pdb)
-        key = (str(receptor_pdb), receptor_pdb.stat().st_mtime_ns)
+        lig_bytes = np.ascontiguousarray(ligand_coords, dtype=np.float64).round(4).tobytes()
+        lig_digest = hashlib.blake2b(lig_bytes, digest_size=8).hexdigest()
+        key = (str(receptor_pdb), receptor_pdb.stat().st_mtime_ns, lig_digest)
         hit = self._pocket_graphs.get(key)
         if hit is not None:
             return hit

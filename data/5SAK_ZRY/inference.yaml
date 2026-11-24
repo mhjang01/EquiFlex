@@ -7,19 +7,23 @@ seed: 42
 device: cuda
 score_summary: true
 force_prepare: false
+scoring:
+  enabled: true
+  checkpoint: weights/pmf_mdn.pt
+  variant: pmf_hybrid
 guidance:
   enabled: true
   t_start: 0.0
   scale: 100.0
   schedule: linear_decay
-  bond_coef: 1.0
-  angle_coef: 1.0
-  vdw_coef: 5.0
-  vdw_active_coef: 1.0
-  vdw_max_coef: 0.0
-  torsion_coef: 0.25
+  bond_coef: 10.0
+  angle_coef: 10.0
+  vdw_coef: 1.0
+  vdw_rec_rec_ratio: 0.15
+  torsion_coef: 0.5
   chiral_coef: 1.0
   chiral_buffer: 0.5236
+  vdw_buffer: 0.20
   grad_clip: 10.0
 sde:
   enabled: false

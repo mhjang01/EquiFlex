@@ -1,8 +1,14 @@
 # EquiFlex
 
-Flexible protein–ligand docking with an SE(3)-equivariant flow-matching model.
+Flexible protein–ligand docking and virtual screening with an SE(3)-equivariant
+flow-matching model (**EquiFlex**) paired with a built-in Reference-Calibrated
+Mixture Density Network scorer (**PMF-Hybrid** / `PMF-MDN`).
+
 Given a receptor structure, a set of pocket residues, and a ligand SMILES,
-EquiFlex jointly samples ligand poses and pocket side-chain conformations.
+EquiFlex jointly samples ligand poses and flexible pocket side-chain
+conformations, then scores each generated pose directly against its own
+predicted receptor while reusing the frozen chemistry trunk representations
+(`q_chem`) computed once during Flow Matching sampling.
 
 ## Installation
 
@@ -13,40 +19,47 @@ git lfs install                 # model weights are stored via Git LFS
 git clone https://github.com/mhjang01/EquiFlex.git
 cd EquiFlex
 uv sync                         # resolves the locked environment + installs equiflex
+bash scripts/patch_unimol.sh    # applies the Uni-Mol v2 padding-invariance patch
 ```
 
-`uv sync` installs the `equiflex` package (src layout) in editable mode. Prefix
-commands with `uv run`, or activate the environment with `source .venv/bin/activate`.
+`uv sync` installs the `equiflex` package (`src/` layout) in editable mode.
+Prefix commands with `uv run`, or activate the environment with
+`source .venv/bin/activate`.
 
-The released checkpoint (`weights/weights.ckpt`, ~306 MB) is tracked with Git LFS;
-ensure `git lfs install` ran before cloning or it will appear as a text pointer.
+Both released checkpoints are tracked via Git LFS:
+- `weights/weights.ckpt` (~306 MB) — EquiFlex flow-matching model
+- `weights/pmf_mdn.pt` (~2.5 MB) — Reference-Calibrated MDN scorer (`PMF-Hybrid`)
 
-Pose scoring defaults to **GenScore**, which is not vendored here. Point
-`$GENSCORE_ROOT` at an upstream [GenScore](https://github.com/sc8668/RTMScore)
-checkout containing `GenScore/` and `trained_models/<model>.pth` (default:
-`~/references/dock/GenScore`, model `GT_0.0_1`). Without it, set
-`scoring.genscore.enabled: false` and select on Vina or Vinardo instead.
+Ensure `git lfs install` ran before cloning (or run `git lfs pull` inside the
+repository) so weight files are materialized rather than LFS pointer stubs.
 
-Optional, for classical pose ranking: [AutoDock Vina](https://vina.scripps.edu/)
-or smina, and [Open Babel](https://openbabel.org/) on `$PATH` (or `$VINA_BIN` /
-`$OBABEL_BIN`).
+> **Optional external scorer:** If you also wish to evaluate upstream
+> [GenScore](https://github.com/sc8668/RTMScore) (`--genscore` or
+> `scoring.genscore.enabled: true`), point `$GENSCORE_ROOT` at a checkout
+> containing `GenScore/` and `trained_models/<model>.pth`. No external
+> installation is required for the default `pmf_hybrid` scorer.
 
 ## Layout
 
 ```
 src/equiflex/
-  model/        SE(3)-equivariant flow-matching model, Lightning trainer, loss
-  prep/         structure parsing, pocket selection, featurization (ESM3, UniMol)
-  inference/    flow-matching sampler, physics guidance, GenScore + Vina scoring
+  model/        SE(3)-equivariant flow-matching model, Lightning trainer, physics losses
+  prep/         structure parsing (mmCIF/PDB), pocket selection, ESM3 & Uni-Mol featurization
+  inference/    flow-matching sampler, cov-A physics guidance, pose writers, unified prep
+  scoring/      Reference-Calibrated MDN (PMF-MDN / pmf_hybrid) pose & screening scorer
   dataprep/     dataset parse + featurize entrypoints
 scripts/
-  run_inference.py   single-system CLI or batch YAML inference
-  run_hts.py         screen a SMILES library against one pocket
-  select_pocket.py   pocket residues at the training cutoff
-  train.py           training entrypoint
-  patch_unimol.sh    Uni-Mol v2 padding-invariance patch
-configs/equiflex_config.yaml      training config of the released checkpoint
-weights/weights.ckpt              released checkpoint (Git LFS)
+  run_inference.py           single-system CLI or batch YAML inference + PMF-Hybrid scoring
+  run_hts.py                 high-throughput screening of a SMILES library against one pocket
+  select_pocket.py           pocket residues & catalytic metal ions at the 5.0 Å training cutoff
+  train.py                   EquiFlex flow-matching training entrypoint
+  build_scorer_cache.py      compact holo complex cache builder for PMF-MDN training
+  cache_equiflex_single.py   frozen EquiFlex q_chem extractor for PMF-MDN training
+  train_single_mdn.py        single-checkpoint PMF-MDN training entrypoint
+  patch_unimol.sh            Uni-Mol v2 padding-invariance patch
+configs/equiflex_config.yaml      training config of the released EquiFlex checkpoint
+weights/weights.ckpt              released EquiFlex checkpoint (Git LFS)
+weights/pmf_mdn.pt                released PMF-MDN scorer checkpoint (Git LFS)
 data/5SAK_ZRY/                    bundled example system (inputs + precomputed features)
 data/posebusters/benchmark.yaml   308-system PoseBusters manifest (pockets, SMILES, ions)
 data_v2_plinder/splits.csv        PLINDER train/val/test split of the released model
@@ -54,11 +67,14 @@ data_v2_plinder/splits.csv        PLINDER train/val/test split of the released m
 
 ## Pocket definition
 
-The model was trained on pockets built by `equiflex.prep.parse.get_pocket_residues`:
-every residue with a heavy atom within **5.0 Å** of any ligand heavy atom, minus
-residues that collide with the ligand (< 0.1 Å, e.g. a metal duplicated in both
-records). Inference pockets must use the same rule; a 4 Å pocket noticeably
-degrades results. Given a reference ligand pose:
+EquiFlex was trained on pockets built by `equiflex.prep.parse.get_pocket_residues`:
+every standard/modified amino-acid residue with a heavy atom within **5.0 Å** of
+any reference ligand heavy atom, minus residues colliding with the ligand
+(< 0.1 Å). Split crystallographic conformations (`altloc`) resolve to the
+highest-occupancy conformer per residue and zero-occupancy dummy atoms are
+masked cleanly.
+
+Given a reference ligand pose:
 
 ```bash
 uv run python scripts/select_pocket.py \
@@ -66,20 +82,18 @@ uv run python scripts/select_pocket.py \
     --ligand   data/5SAK_ZRY/inputs/5SAK_ZRY_ligand.sdf
 ```
 
-prints a ready-to-paste `residues:` block (and `ions:` for free metal ions within
-the cutoff). `--residues-cli` prints the `--residues A:35 A:37 …` form instead.
+prints a ready-to-paste `residues:` YAML block (and `ions:` for standalone metal
+ions within 5.0 Å). Pass `--residues-cli` for the `--residues A:35 A:37 …` CLI
+format.
 
-Residue numbers are what `parse_structure` assigns, **not** author numbering:
-`label_seq_id` for mmCIF input, and for PDB input the 1-based index among the
-chain's standard amino-acid residues in file order (modified residues such as
-MSE are skipped, so it is not a plain position count either). Always take the
-numbers from `select_pocket.py` rather than counting by hand. Every YAML
-shipped here records its pocket rule under `pocket_provenance`.
+Residue numbers match `parse_structure` indexing (`label_seq_id` for mmCIF, or
+1-based chain residue index in file order for PDB); always take them from
+`select_pocket.py` rather than counting author residue numbers by hand.
 
 ## Inference
 
-A ready-to-run example (PoseBusters system `5SAK_ZRY`) ships with precomputed
-features, so no ESM3/UniMol download is needed:
+A ready-to-run example (`5SAK_ZRY`) ships with precomputed features, so no
+ESM3/Uni-Mol download is needed:
 
 ```bash
 uv run python scripts/run_inference.py --config data/5SAK_ZRY/inference.yaml
@@ -87,56 +101,22 @@ uv run python scripts/run_inference.py --config data/5SAK_ZRY/inference.yaml
 
 Per system, the output directory receives:
 
-| file | content |
+| File | Content |
 |---|---|
-| `system_data/` | featurized inputs (reused on the next run unless `force_prepare: true`) |
-| `sample_<i>/complex.cif` | sampled pocket side chains merged into the full receptor |
-| `sample_<i>/ligand.sdf` | sampled ligand pose (bond orders from the SMILES) |
-| `sample_<i>/trajectory_complex.cif` | integration trajectory, with `return_trajectory: true` |
-| `results.pt` | raw coordinate tensors, physics losses, ligand RMSD when a reference is given |
-| `summary.md` | per-sample physics loss and torch-Vina affinity, with `score_summary: true` |
+| `system_data/` | Featurized inputs (reused unless inputs change or `force_prepare: true`) |
+| `sample_<i>/complex.cif` | Sampled pocket side chains merged into the full receptor |
+| `sample_<i>/ligand.sdf` | Sampled ligand pose (with bond orders & stereochemistry) |
+| `sample_<i>/trajectory_complex.cif` | Integration trajectory (`return_trajectory: true`) |
+| `results.pt` | Coordinate tensors, `pmf_hybrid` scores, `best_sample`, physics loss, optional RMSD |
+| `summary.md` | Ranked pose table (`pmf_hybrid`, physics loss, and optional RMSD / GenScore) |
 
-`<output_root>/stats.jsonl` gets one JSON line per system: atom counts, timing,
-per-sample ligand RMSD against `reference_sdf`, or `{"system": ..., "error": ...}`
-when featurization or sampling failed (skipped systems are recorded too, so a
-batch run is fully accounted for).
+`<output_root>/stats.jsonl` appends one JSON record per system with atom counts,
+runtime, `best_sample`, `best_pmf_hybrid`, and per-sample metrics.
 
-### Sampling recipe
+### Sampling & scoring recipe
 
-The shipped configs carry the recipe used for the reported PoseBusters, PoseX
-and PhiBench runs: 10 samples, 20 Euler steps on a uniform schedule, and Tweedie
-physics guidance with the block below (the CrossDock run used the same guidance
-with 40 samples on the `log` schedule):
-
-```yaml
-guidance:
-  enabled: true
-  t_start: 0.0
-  scale: 100.0
-  schedule: linear_decay
-  bond_coef: 1.0
-  angle_coef: 1.0
-  vdw_coef: 5.0
-  vdw_active_coef: 1.0
-  vdw_max_coef: 0.0
-  torsion_coef: 0.25
-  chiral_coef: 1.0
-  chiral_buffer: 0.5236
-  grad_clip: 10.0
-sde:
-  enabled: false
-```
-
-The flat-bottom buffers and vdW cutoff of the guidance energy are synced from the
-checkpoint's training loss unless set explicitly, so the guidance matches what
-the model was trained against. The same values are the defaults of the
-single-system CLI (`--guidance` turns it on).
-
-### Your own system
-
-Point a YAML at a receptor PDB/CIF, the pocket residues from `select_pocket.py`,
-and a ligand SMILES. Delete any stale `system_data/` (or set `force_prepare: true`)
-so features are recomputed:
+The default v10 configuration runs 10 samples × 20 uniform Euler steps with
+cov-A Tweedie physics guidance and `pmf_hybrid` pose selection:
 
 ```yaml
 checkpoint: weights/weights.ckpt
@@ -145,10 +125,24 @@ num_samples: 10
 num_steps: 20
 schedule: uniform
 device: cuda
-guidance: {enabled: true, t_start: 0.0, scale: 100.0, schedule: linear_decay,
-           bond_coef: 1.0, angle_coef: 1.0, vdw_coef: 5.0, vdw_active_coef: 1.0,
-           vdw_max_coef: 0.0, torsion_coef: 0.25, chiral_coef: 1.0,
-           chiral_buffer: 0.5236, grad_clip: 10.0}
+scoring:
+  enabled: true
+  checkpoint: weights/pmf_mdn.pt
+  variant: pmf_hybrid
+guidance:
+  enabled: true
+  t_start: 0.0
+  scale: 100.0
+  schedule: linear_decay
+  bond_coef: 10.0
+  angle_coef: 10.0
+  vdw_coef: 1.0
+  vdw_rec_rec_ratio: 0.15
+  torsion_coef: 0.5
+  chiral_coef: 1.0
+  chiral_buffer: 0.5236
+  vdw_buffer: 0.20
+  grad_clip: 10.0
 systems:
   my_system:
     protein:
@@ -161,9 +155,7 @@ systems:
       ions: ["[Zn+2]"]                         # optional free metal ions
 ```
 
-Featurizing a new system loads ESM3 and UniMol (downloaded on first use) and
-fetches amino-acid reference templates into `./.refs/` in the working directory.
-Single-system CLI mode is also available:
+Single-system CLI mode is also supported:
 
 ```bash
 uv run python scripts/run_inference.py \
@@ -174,103 +166,89 @@ uv run python scripts/run_inference.py \
     --output-dir ./output
 ```
 
-## Pose scoring
+## Pose & virtual-screening scoring (`PMF-Hybrid`)
 
-Every scorer sees the receptor the model produced, rebuilt from each pose's own
-`complex.cif`, so the sampled side chains are what gets scored. Scoring a
-predicted ligand against the input or crystal pocket instead inflates learned
-scores substantially.
+Every pose is scored against its **own sampled flexible receptor** directly from
+in-memory tensors (no PDB/CIF disk round-trip). During Flow Matching sampling,
+the chemistry trunk already computes the frozen 512-dim atom single
+representations (`q_chem`) once per complex; `run_inference.py` and `run_hts.py`
+snatch `(rec_q_chem, lig_q_chem)` directly from that forward pass so
+`PMF-MDN` adds negligible overhead (~1–2 ms per ligand batch).
 
-GenScore is the default selector (see Installation for `$GENSCORE_ROOT`).
-`summary.md` also reports a torch port of the Vina function, which is convenient
-but does not match the binary pose-for-pose (hydrogen placement and nitrogen
-typing differ); `equiflex.inference.vina_binary_score_pose` calls the real
-binary in `--score_only` mode on the same rebuilt receptor.
+`pmf_hybrid` (`hybrid_pmf_gated`) combines:
+1. **Reference-Calibrated PMF attraction**: distance-shell spline baseline
+   subtraction $\log(p_{\text{MDN}}(d) / p_{\text{ref}}(d))_+$ over $d \le 6\,\text{Å}$
+   plus a learned steric clash penalty over $r_{\text{coord}}(i)+r_{\text{coord}}(j)-d$.
+2. **Smooth pose-validity gate**: exponential gate combining pair clash severity
+   and internal/intermolecular v10 physics energy.
 
 ## High-throughput screening
 
-`run_hts.py` screens a SMILES library against a single pocket. The receptor is
-parsed and featurized once, ligands are conformer-generated and UniMol-embedded
-in batches, and each ligand is sampled against the same pocket while finished
-poses are scored in a background pool. Every stage resumes from disk.
+`run_hts.py` screens a SMILES/CSV/SDF library against a single receptor pocket.
+The receptor is featurized once, library ligands are conformer-generated in a
+process pool and Uni-Mol-embedded in GPU shards, and each ligand is sampled and
+scored with `pmf_hybrid` reusing the sampler's `q_chem`:
 
 ```bash
 uv run python scripts/run_hts.py --config hts.yaml [--limit N] [--force-prepare]
 ```
 
-The module docstring documents every YAML key. Outputs are `scores.csv` (one row
-per pose), `ranking.csv` (one row per ligand, best score first) and `errors.tsv`;
-re-running with the same `output_root` skips prepared shards and scored ligands.
+Minimal `hts.yaml`:
 
-## PoseBusters benchmark
-
-`data/posebusters/benchmark.yaml` lists the 308 systems with 5 Å pockets,
-ligand SMILES, free metal ions within the cutoff, and reference SDF names, all
-relative to a raw benchmark root laid out as `<id>/<id>_protein.pdb` and
-`<id>/<id>_ligand.sdf`. It converts directly into a `run_inference.py` batch
-config; the evaluation harness behind the reported numbers is not part of this
-tree.
-
-`run_inference.py` reuses `system_data/` if its files and feature keys are
-present. It does not check which pocket cutoff produced them, so after changing
-a pocket definition re-run with `force_prepare: true` (or `--force-prepare`).
-
-## Data preparation
-
-Training/eval data is prepared in two stages. Each source system is a directory
-containing `receptor.cif` and `ligand_files/*.sdf`.
-
-**Stage 1 — parse** structures into per-system intermediates (pocket at 5 Å),
-writing `ligands.pkl`, `pocket_residues.pkl` and `sequence_data.pkl` per system:
-
-```python
-from pathlib import Path
-from equiflex.dataprep.metadata_extraction import parse_single_system
-
-parse_single_system(
-    system_dir=Path("raw/5SAK_ZRY"),   # holds receptor.cif + ligand_files/
-    storage_dir=Path("data"),          # per-system output dir is created here
-)
+```yaml
+checkpoint: weights/weights.ckpt
+output_root: ./hts_output
+device: cuda
+num_samples: 8
+num_steps: 20
+keep_samples: best              # best | all | coords
+guidance:
+  enabled: true
+  scale: 100.0
+  schedule: linear_decay
+receptor:
+  path: data/5SAK_ZRY/inputs/5SAK_ZRY_protein.pdb
+  reference:
+    sdf: data/5SAK_ZRY/inputs/5SAK_ZRY_ligand.sdf   # or ccd: ZRY on a holo template
+  pocket_cutoff: 5.0
+  ions: auto
+ligands:
+  path: library.smi
+scoring:
+  select_by: mdn
+  mdn:
+    enabled: true
+    checkpoint: weights/pmf_mdn.pt
+    variant: pmf_hybrid
 ```
 
-**Stage 2 — featurize** the parsed systems (graph features + ESM3 + UniMol):
+Outputs in `output_root`:
+- `scores.csv` — per-pose `mdn` (`pmf_hybrid`), `physics_loss`, and optional `genscore`
+- `pmf_variants.csv` — all PMF-MDN readout variants and raw physical components per pose
+- `ranking.csv` — ligands ranked descending by best `select_by` pose score
+- `poses/` — kept complex structures (`best`, `all`, or compact `coords` packs)
 
-```python
-from equiflex.dataprep.featurize_data import main as featurize
-
-featurize(data_dir="data", run_esm3=True, run_unimol=True, device="cuda")
-```
-
-This writes the tensors the model consumes into each system directory:
-`ligand_features.pt`, `pocket_features.pt`, `esm3_embeddings.pt` and
-`unimol_embeddings.pt`.
-
-New ligand features include an ordered atom/entity signature. Uni-Mol extraction
-writes the matching signature to `unimol_embeddings.meta.json`; keep this sidecar
-with the tensor when copying a prepared system. An explicit preparation run
-rebuilds graph features with missing/stale signatures and regenerates unverified
-or inconsistent embedding caches, even with `skip_existing=True`. This can
-recompute older caches once rather than silently reusing them.
-
-Training and inference reject mismatched ligand/embedding atom counts before the
-model forward pass. Legacy datasets without signatures remain readable when
-their dimensions agree, but their atom-order provenance is unverified. If ligand
-entities or atom order change (including adding/removing ions), rerun preparation;
-do not fix the mismatch by blindly truncating or padding embeddings. Evaluation
-failures log the split, system context and exception traceback.
-
-The PLINDER split used for the released model is `data_v2_plinder/splits.csv`
-(`system_id,split`; 62,407 train / 817 val / 1,027 test).
+Re-running with the same `output_root` automatically resumes from prepared
+shards and already-scored ligands.
 
 ## Training
+
+### Flow-matching model (`EquiFlex`)
+
+Prepare parsed and featurized systems (`equiflex.dataprep.metadata_extraction`
+followed by `equiflex.dataprep.featurize_data`), then train:
 
 ```bash
 uv run python scripts/train.py --config configs/equiflex_config.yaml --data-dir /path/to/data
 ```
 
-`configs/equiflex_config.yaml` is the configuration the released checkpoint was trained
-with. `--data-dir` overrides `data.data_dir`; `data.split_csv` points at the
-shipped PLINDER split CSV and `data.test_data_dir` at the held-out systems used
-by the RMSD callback, so edit those two in the YAML for your own layout.
-`--resume <train.ckpt>` continues from a full training checkpoint; the slim
-released weights carry no optimizer state.
+### Scorer (`PMF-MDN`)
+
+Build the holo scorer cache, extract frozen `q_chem` single representations from
+`weights/weights.ckpt`, and train the single-checkpoint `PMF-MDN` head:
+
+```bash
+uv run python scripts/build_scorer_cache.py --data-root data_v2_plinder
+uv run python scripts/cache_equiflex_single.py --checkpoint weights/weights.ckpt
+uv run python scripts/train_single_mdn.py --out-dir checkpoints/pmf_mdn
+```

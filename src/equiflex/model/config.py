@@ -16,56 +16,40 @@ from .loss import LossConfig
 @dataclass
 class DataConfig:
     """Configuration for data loading."""
-    data_dir: str = './pdbbind_data'
-    test_data_dir: Optional[str] = None
-    pb_data_dir: Optional[str] = None  # PoseBusters benchmark dir (separate from test split)
-    batch_size: int = 8
-    systems_per_batch: int = 1         # Distinct systems per GPU step; each gets batch_size timestep copies
-    pad_systems: bool = True            # Pad distinct systems into one faster multi-system batch
-    num_workers: int = 4
+    data_dir: str = 'data_v2_plinder/trainval'
+    test_data_dir: Optional[str] = 'data_v2_plinder/test'
+    pb_data_dir: Optional[str] = 'data/posebusters/featurized'
+    batch_size: int = 16
+    systems_per_batch: int = 1
+    pad_systems: bool = True
+    num_workers: int = 16
     shuffle: bool = True
     pin_memory: bool = True
-
-    # Train/val split
-    val_ratio: float = 0.05        # Fraction of systems for validation (only used if split_csv is None)
-    val_batches: int = 100         # Number of validation batches per validation epoch
-
-    # Pre-computed splits CSV (recommended)
-    split_csv: Optional[str] = 'data_v2_plinder/splits.csv'
-
-    # Legacy: directory-based splits (deprecated, use split_csv instead)
-    split_dir: Optional[str] = None
-
-    # Pre-load all (train+val) systems' tensors into RAM at startup; with
-    # Linux fork-based DataLoader workers the cache is shared copy-on-write.
+    val_batches: int = 2000
+    split_csv: str = 'data_v2_plinder/splits.csv'
     preload: bool = False
 
 
 @dataclass
 class OptimizerConfig:
     """Configuration for optimizer."""
-    # Optimizer type: 'adamw', 'muon', or 'normuon'
     optimizer_type: str = 'muon'
-
-    # Muon/NorMuon parameters (for 2D hidden weights)
-    muon_lr: float = 0.02             # Muon learning rate
-    muon_momentum: float = 0.95       # Muon momentum
-    muon_weight_decay: float = 1e-2   # Muon weight decay
-
-    # AdamW parameters (for embeddings, biases, output heads, or all params if optimizer_type='adamw')
-    adam_lr: float = 3e-4             # AdamW learning rate
-    adam_beta1: float = 0.9           # Adam beta1
-    adam_beta2: float = 0.95          # Adam beta2
-    adam_eps: float = 1e-10           # Adam epsilon
-    adam_weight_decay: float = 1e-5   # AdamW weight decay
+    muon_lr: float = 5e-3
+    muon_momentum: float = 0.95
+    muon_weight_decay: float = 0.1
+    adam_lr: float = 1e-4
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    adam_eps: float = 1e-10
+    adam_weight_decay: float = 0.0
 
 
 @dataclass
 class SchedulerConfig:
     """Configuration for learning rate scheduler (linear warmup + linear decay)."""
-    warmup_steps: int = 1000              # Linear warmup steps
-    start_factor: float = 0.01            # lr starts at start_factor * base_lr
-    end_factor: float = 0.0               # lr ends at end_factor * base_lr
+    warmup_steps: int = 2000
+    start_factor: float = 1e-3
+    end_factor: float = 1e-5
 
 
 @dataclass
@@ -78,44 +62,37 @@ class EMAConfig:
 @dataclass
 class LoggingConfig:
     """Configuration for logging and checkpointing."""
-    # WandB
-    use_wandb: bool = True
+    use_wandb: bool = False
     wandb_project: str = 'flex'
-    wandb_run_name: Optional[str] = None
+    wandb_run_name: Optional[str] = 'v10_512'
     wandb_entity: Optional[str] = None
-
-    # Logging frequency
-    log_every_n_steps: int = 50
-
-    # Gradient and parameter logging
-    watch_model: bool = True                    # Enable wandb.watch for gradients/params
-    watch_log: str = 'gradients'                # 'gradients', 'parameters', 'all', or None
-    watch_log_freq: int = 1000                  # How often to log gradients/params
-
-    # Checkpointing
+    log_every_n_steps: int = 100
+    watch_model: bool = True
+    watch_log: str = 'all'
+    watch_log_freq: int = 10000
     checkpoint_dir: str = 'checkpoints'
     save_top_k: int = 3
-    checkpoint_every_n_steps: int = 5000
+    checkpoint_every_n_steps: int = 1000
 
 
 @dataclass
 class TrainingConfig:
     """Configuration for training loop."""
-    max_steps: int = 100000
+    max_steps: int = 50000
     gradient_clip_val: float = 1.0
-    accumulate_grad_batches: int = 1
-    val_check_interval: int = 1000
-    precision: str = '32'          # '32', '16-mixed', 'bf16-mixed'
-    devices: int = 1
-    seed: int = 42
-    use_compile: bool = False       # Use torch.compile for faster training
-    compile_mode: str = 'reduce-overhead'  # 'default', 'reduce-overhead', 'max-autotune'
-    phys_loss_warmup_steps: int = 5000  # Warmup steps for physical loss terms
+    accumulate_grad_batches: int = 16
+    val_check_interval: int = 20000
+    precision: str = 'bf16-mixed'
+    devices: int = 4
+    seed: int = 990131
+    use_compile: bool = False
+    compile_mode: str = 'reduce-overhead'
+    phys_loss_warmup_steps: int = 5000
     num_rmsd_samples: int = 30
-    num_steps: int = 100
-    timestep_sampler: str = 'logit_normal'  # 'uniform' or 'logit_normal'
-    use_config: bool = False  # ConFIG conflict-free gradient update over [flow, physics] groups
-    reset_optimizer_state: bool = False  # drop optimizer/scheduler state on resume (param groups changed)
+    num_steps: int = 50
+    timestep_sampler: str = 'uniform'
+    use_config: bool = True
+    reset_optimizer_state: bool = False
 
 
 @dataclass

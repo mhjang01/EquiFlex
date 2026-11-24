@@ -6,7 +6,6 @@ import cuequivariance_torch as cuet
 from torch.utils.checkpoint import checkpoint
 from typing import Optional, Dict, Tuple
 from dataclasses import dataclass
-from torch_scatter import scatter
 
 from .layers import (
     AdaLN,
@@ -34,8 +33,8 @@ class FlexConfig:
     unimol_dim: int = 1536
 
     # Hidden dimensions
-    ns: int = 256
-    nv: int = 8
+    ns: int = 512
+    nv: int = 32
     pair_hidden_dim: int = 256
 
     # Layer counts
@@ -44,48 +43,42 @@ class FlexConfig:
 
     # Attention settings
     num_atom_heads: int = 8
-    num_geo_heads: int = 4
-    attn_dropout: float = 0.1
+    num_geo_heads: int = 8
+    attn_dropout: float = 0.0
     use_gated_attention: bool = True
-    use_qk_norm: bool = True  # QK normalization for attention stability
+    use_qk_norm: bool = True
 
-    # Other settings
-    initial_dropout: float = 0.0  # Dropout in initial embedding layers
+    # Regularization & embeddings
+    initial_dropout: float = 0.3
     output_dropout: float = 0.1
-    use_embeddings: bool = True  # Whether to use ESM/UniMol embeddings
+    use_embeddings: bool = True
 
     # Time embedding
-    time_embed_dim: int = 256
+    time_embed_dim: int = 512
     time_max_period: int = 10000
 
     # Gradient checkpointing
-    use_gradient_checkpointing: bool = False
-    gradient_checkpoint_every: int = 2  # Checkpoint every N layers (1 = all, 2 = every other)
+    use_gradient_checkpointing: bool = True
+    gradient_checkpoint_every: int = 2
 
-    # Coordinate scaling
-    coord_scale: float = 16.0  # Scale factor for coordinates (divide input, multiply output)
-    geo_dist_bins: int = 32    # #1: RBF bins for the live distance bias (0 disables)
-    geo_dist_max: float = 20.0  # max distance (Å) for the distance-bias RBF
-    # Prior x0 noise scale (Å). Sidechain noise is N(CB_center, sigma^2); ligand
-    # noise is N(backbone_COM, sigma^2). Ligand sigma ~ ligand radius of gyration
-    # (~5 Å) so the prior cloud matches the molecule's spatial extent instead of
-    # a tight 1-Å blob it must explode outward from.
+    # Coordinate scaling & live distance RBF
+    coord_scale: float = 16.0
+    geo_dist_bins: int = 32
+    geo_dist_max: float = 20.0
+
+    # Prior x0 noise scale (Å): sidechain ~ N(CB_ideal, sigma^2), ligand ~ N(backbone_COM, sigma^2)
     sidechain_prior_sigma: float = 2.0
-    ligand_prior_sigma: float = 5.0
-    # Attention soft capping
-    soft_cap: float = 50.0  # Soft cap for attention scores (prevents saturation)
+    ligand_prior_sigma: float = 4.0
 
-    # Attention stats logging
+    # Attention soft capping & diagnostics
+    soft_cap: float = 30.0
     return_attn_stats: bool = False
 
-    # Chemistry trunk widths. The v10 architecture itself is not optional: the
-    # SwiGLU FFN, per-head pair bias, pair transition, rec<->lig cross attention,
-    # entity-scoped triangle, outer-product-mean mixing, per-layer r_ij message,
-    # vector norm, vector->scalar readout and the l=2 flow head are always on.
+    # Chemistry trunk widths & tensor-product backend
     chem_ffn_mult: int = 4
     chem_pair_transition_mult: int = 2
-    chem_opm_dim: int = 32         # outer-product-mean single->pair mixing width (c)
-    tp_method: str = 'naive'       # cuet FCTP method; 'naive' is ~30x faster than 'fused'
+    chem_opm_dim: int = 32
+    tp_method: str = 'naive'
 
     def __post_init__(self):
         """Validate configuration after initialization."""
@@ -364,7 +357,6 @@ class FlexModel(nn.Module):
         result = {
             'rec_flow': rec_flow,
             'lig_flow': lig_flow,
-            'eva_output': None,
         }
         if return_attn:
             result['attn_stats'] = attn_stats
@@ -396,9 +388,7 @@ class FlexModel(nn.Module):
         rec_missing_mask: Optional[torch.Tensor] = None,
         system_index_per_timestep: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        '''
-        V3-compatible entry point. If q_chem/p_chem are provided, skips chemistry trunk.
-        '''
+        """Full forward pass; skips the chemistry trunk when q_chem/p_chem are cached."""
         N_rec = rec_atom_feats.shape[1]
 
         if q_chem is None or p_chem is None:

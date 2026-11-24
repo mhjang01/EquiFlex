@@ -233,12 +233,13 @@ def process_pocket_residues(pocket_residues: Dict) -> Optional[Dict]:
 
             residue_keys.append((chain_id, resname, resnum, entity_id))
             # res_data is often reference-template dict + coords (no ``resnum`` key);
-            # use tuple key ``resnum`` and optional ``pdb_resnum`` from parse.
+            # use tuple key ``resnum`` and optional ``pdb_resnum`` / ``auth_chain_id`` from parse.
             struct_num = int(res_data.get('pdb_resnum', resnum))
             icode_raw = res_data.get('pdb_icode', '') or ''
             icode = icode_raw.strip() if isinstance(icode_raw, str) else str(icode_raw).strip()
+            overlay_cid = str(res_data.get('auth_chain_id', chain_id))
             overlay_residue_keys.append(
-                (str(chain_id).upper(), str(resname).upper(), struct_num, icode),
+                (overlay_cid, str(resname).upper(), struct_num, icode),
             )
             n_atoms_per_residue.append(n_atoms)
             atom_offset += n_atoms

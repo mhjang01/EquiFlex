@@ -1,5 +1,5 @@
 """
-Flow matching inference sampler for Flex model (V4).
+Flow matching inference sampler for EquiFlex (v10).
 
 Integrates the learned velocity field from t=0 (noise) to t=1 (data)
 using Euler integration with configurable time scheduling.
@@ -9,23 +9,23 @@ Usage:
     results = sampler.sample(
         data=processed_data,
         num_samples=10,
-        num_steps=100,
-        schedule='linear',
+        num_steps=20,
+        schedule='uniform',
     )
 """
 
-import math
-import torch
-import torch.nn as nn
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Literal, Union
-import numpy as np
-from tqdm import tqdm
-from torch.profiler import record_function
+from typing import Dict, List, Literal, Optional, Union
 
-from equiflex.prep.geometry import place_cb_ideal
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.profiler import record_function
+from tqdm import tqdm
+
 from equiflex.inference.guidance import GuidanceConfig, TweedieGuidance
+from equiflex.prep.geometry import place_cb_ideal
 
 logger = logging.getLogger(__name__)
 
@@ -41,96 +41,30 @@ class SDEConfig:
     where w(s) = (1-s)/(s + eps_w); no noise for t0 >= w_cutoff (avoids noise
     near the data endpoint). sigma=0 reduces to the deterministic ODE.
 
-    Note: ml-simplefold also adds a `w(t) * score(x_t)` drift term derived from
-    the linear-interpolant marginal score. We omit that term — empirically it
-    over-scales relative to the noise (their formula uses w not w*sigma) and
-    competes with our Tweedie physics guidance, distorting aromatics. The pure
-    noise injection here suffices to add diversity without degrading geometry.
-
     Frozen atoms (receptor backbone + CB, and missing receptor atoms whose
     coordinates are placeholders) get neither drift nor noise.
 
     `score_drift=True` replaces the drift-free kick with the marginal-preserving
-    Ornstein-Uhlenbeck step the interpolant actually implies. For x_t = t*x_1 +
-    (1-t)*x_0 with x_0 ~ N(mu, s0^2 I), the marginal score is algebraic in the
-    predicted velocity (no extra NFE):
+    Ornstein-Uhlenbeck step implied by the linear interpolant x_t = t*x_1 +
+    (1-t)*x_0 with x_0 ~ N(mu, s0^2 I):
 
         x1_hat = x_t + (1-t)*v
         m      = t*x1_hat + (1-t)*mu          # marginal mean
-        grad log p_t(x_t) = -(x_t - m) / ((1-t)^2 * s0^2)
-
-    With diffusion lambda(t) = 2*sigma*s0^2*w(t), the marginal-preserving SDE
-    dx = [v + (lambda/2)*grad log p_t] dt + sqrt(lambda) dW has, over a step, the
-    exact OU solution (s0^2 cancels in the drift, survives in the noise):
-
-        c = sigma * log((t1+eps_w)/(t0+eps_w))
+        c      = sigma * log((t1+eps_w)/(t0+eps_w))
         x <- m + (x - m)*exp(-c) + N(0, (1-t1)^2 * s0^2 * (1-exp(-2c)))
-
-    The exponential form is unconditionally stable, unlike an Euler drift step
-    (w(t) ~ 1/eps_w near t=0 blows up at dt=0.05). Noise vanishes as t->1 on its
-    own, so w_cutoff is unused in this mode. The drift-free mode (default) is the
-    old behaviour: isotropic kicks that the mean-field velocity re-contracts by
-    (1-t_end)/(1-t) -> 0, so they barely change the sample.
 
     `mode` selects which subsystem receives noise:
         'both'     — receptor (mobile atoms) + ligand (default).
-        'receptor' — only receptor mobile atoms; ligand stays deterministic so a
-                     good pose is preserved while sidechains re-anneal.
+        'receptor' — only receptor mobile atoms; ligand stays deterministic.
         'ligand'   — only ligand.
-    The deterministic drift always acts on all atoms, so the un-noised subsystem
-    still co-adapts through the velocity field.
     """
 
     enabled: bool = False
-    sigma: float = 0.15  # noise scale; 0 = deterministic. 0.15 ≈ +50% diversity.
+    sigma: float = 0.15  # noise scale; 0 = deterministic.
     eps_w: float = 0.01  # epsilon in w(t) denominator (controls noise envelope shape)
     w_cutoff: float = 0.99  # zero noise above this t (avoid endpoint blow-up)
     mode: Literal["both", "receptor", "ligand"] = "both"
     score_drift: bool = False  # marginal-preserving OU step instead of bare noise
-
-
-@dataclass
-class BranchConfig:
-    """Mid-flight branching: diversify by splitting trajectories, not by noise.
-
-    At the first timestep with t >= at_t, every live trajectory is duplicated
-    `factor` times. Copy 0 is left untouched; each other copy gets a random
-    rotation of the ligand about its own centroid plus a Gaussian translation.
-    Both copies are then carried to t=1 in one batch, so the first half of the
-    path is computed once and the cost is (at_t)*B + (1-at_t)*B*factor steps
-    instead of B*factor full trajectories.
-
-    Rotating the in-flight state rotates signal and noise together. The prior is
-    isotropic, so a rotated noise draw is an equally valid noise draw: this is
-    distributionally the same as rotating the clean estimate and resampling the
-    noise, but without a backward jump.
-
-    `at_t` matters: the noise scale at time t is (1-t)*ligand_prior_sigma, and a
-    perturbation only survives if it displaces atoms by more than that. At t=0.5
-    with sigma 4 A the threshold is ~2 A, so full rotations survive and small
-    ones are absorbed. Measured: at t=0.3 hypothesis survival halves.
-    """
-
-    enabled: bool = False
-    at_t: float = 0.5
-    factor: int = 2           # copies per trajectory, including the original
-    max_rot_deg: float = 180.0
-    trans_sigma: float = 1.0  # Angstrom
-
-
-def _random_rotations(n: int, max_deg: float, device, dtype) -> torch.Tensor:
-    """n uniform random rotation matrices with angle <= max_deg."""
-    axis = torch.randn(n, 3, device=device, dtype=dtype)
-    axis = axis / axis.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-    angle = torch.rand(n, device=device, dtype=dtype) * (max_deg * math.pi / 180.0)
-    K = torch.zeros(n, 3, 3, device=device, dtype=dtype)
-    K[:, 0, 1], K[:, 0, 2] = -axis[:, 2], axis[:, 1]
-    K[:, 1, 0], K[:, 1, 2] = axis[:, 2], -axis[:, 0]
-    K[:, 2, 0], K[:, 2, 1] = -axis[:, 1], axis[:, 0]
-    eye = torch.eye(3, device=device, dtype=dtype).expand(n, 3, 3)
-    s = angle.view(n, 1, 1).sin()
-    c = angle.view(n, 1, 1).cos()
-    return eye + s * K + (1 - c) * (K @ K)
 
 
 def get_time_schedule(
@@ -152,7 +86,6 @@ def get_time_schedule(
     if schedule == "uniform":
         return torch.linspace(0.0, 1.0, num_steps + 1)
     elif schedule == "log":
-        # Matches _euler_integrate in trainer.py
         t = 1.0 - torch.logspace(-2, 0, num_steps + 1).flip(0)
         t = t - t.min()
         t = t / t.max()
@@ -163,9 +96,9 @@ def get_time_schedule(
 
 class FlowMatchingSampler:
     """
-    Sampler for FlexModelV4 using Euler integration.
+    Sampler for FlexModel using Euler integration.
 
-    The V4 chemistry trunk is run once (B=1) before integration.
+    The chemistry trunk is run once (B=1) before integration.
     The flow trunk is called per timestep with q_chem/p_chem cached.
     """
 
@@ -185,7 +118,7 @@ class FlowMatchingSampler:
         B: int,
     ) -> Dict[str, torch.Tensor]:
         """
-        Build batched inputs for V4.
+        Build batched inputs for FlexModel.
 
         System-level tensors (chemistry trunk inputs) stay at [1, ...].
         Per-timestep tensors (masks) are expanded to [B, ...].
@@ -195,48 +128,19 @@ class FlowMatchingSampler:
         N_rec = data["_n_rec"]
         N_lig = data["_n_lig"]
 
-        rec_uid_vec = data["rec_uid_vec"]
-        if not isinstance(rec_uid_vec, torch.Tensor):
-            rec_uid_vec = torch.tensor(rec_uid_vec, dtype=torch.long)
+        rec_uid_vec = torch.as_tensor(data["rec_uid_vec"], dtype=torch.long)
+        lig_uid_vec = torch.as_tensor(data["lig_uid_vec"], dtype=torch.long)
+        rec_backbone_mask = torch.as_tensor(data["rec_backbone_mask"], dtype=torch.float32)
+        rec_cb_mask = torch.as_tensor(data["rec_cb_mask"], dtype=torch.float32)
+        rec_missing_mask = torch.as_tensor(data["rec_missing_mask"], dtype=torch.bool)
 
-        lig_uid_vec = data["lig_uid_vec"]
-        if not isinstance(lig_uid_vec, torch.Tensor):
-            lig_uid_vec = torch.tensor(lig_uid_vec, dtype=torch.long)
-
-        rec_backbone_mask = data.get("rec_backbone_mask")
-        if rec_backbone_mask is None:
-            rec_backbone_mask = torch.zeros(N_rec, dtype=torch.float32)
-        elif not isinstance(rec_backbone_mask, torch.Tensor):
-            rec_backbone_mask = torch.tensor(rec_backbone_mask, dtype=torch.float32)
-
-        rec_cb_mask = data.get("rec_cb_mask")
-        if rec_cb_mask is None:
-            rec_cb_mask = torch.zeros(N_rec, dtype=torch.float32)
-        elif not isinstance(rec_cb_mask, torch.Tensor):
-            rec_cb_mask = torch.tensor(rec_cb_mask, dtype=torch.float32)
-
-        rec_missing_mask = data.get("rec_missing_mask")
-        if rec_missing_mask is None:
-            rec_missing_mask = torch.zeros(N_rec, dtype=torch.bool)
-        elif not isinstance(rec_missing_mask, torch.Tensor):
-            rec_missing_mask = torch.tensor(rec_missing_mask, dtype=torch.bool)
-        else:
-            rec_missing_mask = rec_missing_mask.bool()
-
-        # No zeros fallback: prep raises on a missing constraint matrix, so every
-        # featurised system has one. An all-zero matrix is a valid "no info" pair
-        # feature for the model but means "every bond must be 0 A long" to the
-        # physics guidance, which reads the same tensor as literal distance
-        # bounds. Substituting zeros here converts missing data into a silent
-        # geometry collapse; a KeyError is the correct outcome.
         for key in ("rec_constraint_matrix", "lig_constraint_matrix"):
             if data.get(key) is None:
                 raise KeyError(
                     f"{key} is missing from the inference data. It is a required "
                     "input (pair feature for the model, distance bounds for the "
                     "physics guidance). Load systems via "
-                    "run_inference.load_system_data, which reads the matrices "
-                    "prep writes into pocket_features.pt / ligand_features.pt."
+                    "equiflex.inference.process.load_system_data."
                 )
         rec_constraint_matrix = data["rec_constraint_matrix"]
         lig_constraint_matrix = data["lig_constraint_matrix"]
@@ -272,67 +176,77 @@ class FlowMatchingSampler:
         """
         Initialize noise coordinates, matching _prepare_flow_matching in trainer.py:
           - Backbone + CB: fixed at GT (CB keeps its GT coordinates)
-          - Sidechain (non-CB): N(ideal CB position, I)
-          - Ligand: N(0, I)
+          - Sidechain (non-CB): N(ideal CB position, sidechain_prior_sigma^2 I)
+          - Ligand: N(0, ligand_prior_sigma^2 I)
         """
         N_rec = data["_n_rec"]
         N_lig = data["_n_lig"]
         device = self.device
 
         rec_gt = data["rec_atom_coords"].to(device)  # [N_rec, 3]
-        rec_backbone_mask = data.get("rec_backbone_mask")  # [N_rec]
-        if rec_backbone_mask is None:
-            rec_backbone_mask = torch.zeros(N_rec, dtype=torch.float32, device=device)
-        else:
-            rec_backbone_mask = rec_backbone_mask.to(device)
-
-        rec_cb_mask = data.get("rec_cb_mask")
-        if rec_cb_mask is None:
-            rec_cb_mask = torch.zeros(N_rec, dtype=torch.float32, device=device)
-        else:
-            rec_cb_mask = rec_cb_mask.to(device)
-
-        rec_uid_vec = data["rec_uid_vec"]
-        if not isinstance(rec_uid_vec, torch.Tensor):
-            rec_uid_vec = torch.tensor(rec_uid_vec, dtype=torch.long)
-        rec_uid_vec = rec_uid_vec.to(device)  # [N_rec]
+        rec_backbone_mask = torch.as_tensor(
+            data["rec_backbone_mask"], dtype=torch.float32, device=device
+        )
+        rec_cb_mask = torch.as_tensor(
+            data["rec_cb_mask"], dtype=torch.float32, device=device
+        )
+        rec_missing_mask = torch.as_tensor(
+            data.get("rec_missing_mask", torch.zeros(N_rec, dtype=torch.bool, device=device)),
+            dtype=torch.bool,
+            device=device,
+        )
+        rec_uid_vec = torch.as_tensor(
+            data["rec_uid_vec"], dtype=torch.long, device=device
+        )
 
         backbone_mask_3d = rec_backbone_mask.unsqueeze(-1)  # [N_rec, 1]
         cb_mask_3d = rec_cb_mask.unsqueeze(-1)  # [N_rec, 1]
-        fixed_mask = backbone_mask_3d + cb_mask_3d  # [N_rec, 1]
+        missing_mask_3d = rec_missing_mask.float().unsqueeze(-1)  # [N_rec, 1]
+        fixed_mask = (backbone_mask_3d + cb_mask_3d + missing_mask_3d).clamp(max=1.0)  # [N_rec, 1]
 
-        # Compute noise center: ideal CB from backbone or fallback to COM
+        n_residues = int(rec_uid_vec.max().item()) + 1 if N_rec > 0 else 0
+        present_3d = (~rec_missing_mask).float().unsqueeze(-1)
+        res_sum = torch.zeros(max(n_residues, 1), 3, device=device, dtype=rec_gt.dtype)
+        res_cnt = torch.zeros(max(n_residues, 1), 1, device=device, dtype=rec_gt.dtype)
+        if N_rec > 0:
+            res_sum.scatter_add_(0, rec_uid_vec.unsqueeze(-1).expand(-1, 3), rec_gt * present_3d)
+            res_cnt.scatter_add_(0, rec_uid_vec.unsqueeze(-1), present_3d)
+        res_fallback = torch.where(
+            res_cnt > 0, res_sum / res_cnt.clamp(min=1.0), torch.zeros_like(res_sum)
+        )
+
         bai = data.get("rec_backbone_atom_indices")
-        if bai is not None:
+        if bai is not None and n_residues > 0:
             n_idx = bai["n_idx"].to(device)
             ca_idx = bai["ca_idx"].to(device)
             c_idx = bai["c_idx"].to(device)
             is_gly = bai["is_gly"].to(device)
 
-            n_coords = rec_gt[n_idx]  # [n_residues, 3]
-            ca_coords = rec_gt[ca_idx]  # [n_residues, 3]
-            c_coords = rec_gt[c_idx]  # [n_residues, 3]
+            safe_n = n_idx.clamp(min=0)
+            safe_ca = ca_idx.clamp(min=0)
+            safe_c = c_idx.clamp(min=0)
+            has_n = (n_idx >= 0) & (~rec_missing_mask[safe_n])
+            has_ca = (ca_idx >= 0) & (~rec_missing_mask[safe_ca])
+            has_c = (c_idx >= 0) & (~rec_missing_mask[safe_c])
+            valid_frame = has_n & has_ca & has_c
+
+            n_coords = rec_gt[safe_n]
+            ca_coords = rec_gt[safe_ca]
+            c_coords = rec_gt[safe_c]
 
             cb_ideal = place_cb_ideal(n_coords, ca_coords, c_coords)
-            cb_center = torch.where(is_gly.unsqueeze(-1), ca_coords, cb_ideal)
-
+            cb_frame = torch.where(is_gly.unsqueeze(-1), ca_coords, cb_ideal)
+            fallback = torch.where(
+                has_ca.unsqueeze(-1), ca_coords, res_fallback[: len(n_idx)]
+            )
+            cb_center = torch.where(valid_frame.unsqueeze(-1), cb_frame, fallback)
             atom_noise_center = cb_center[rec_uid_vec]  # [N_rec, 3]
         else:
-            # Fallback: per-residue backbone COM
-            n_residues = rec_uid_vec.max().item() + 1
-            weighted = backbone_mask_3d * rec_gt
-            res_sum = torch.zeros(n_residues, 3, device=device)
-            res_count = torch.zeros(n_residues, 1, device=device)
-            res_sum.scatter_add_(0, rec_uid_vec.unsqueeze(-1).expand(-1, 3), weighted)
-            res_count.scatter_add_(0, rec_uid_vec.unsqueeze(-1), backbone_mask_3d)
-            res_count = res_count.clamp(min=1.0)
-            res_com = res_sum / res_count
-            atom_noise_center = res_com[rec_uid_vec]
+            atom_noise_center = res_fallback[rec_uid_vec]
 
-        # Prior noise scales must match training (model config).
         cfg = getattr(self.model, 'config', None)
-        sc_sigma = getattr(cfg, 'sidechain_prior_sigma', 1.0)
-        lig_sigma = getattr(cfg, 'ligand_prior_sigma', 1.0)
+        sc_sigma = getattr(cfg, 'sidechain_prior_sigma', 2.0)
+        lig_sigma = getattr(cfg, 'ligand_prior_sigma', 4.0)
 
         def _randn(shape):
             return torch.randn(shape, device=device)
@@ -375,15 +289,17 @@ class FlowMatchingSampler:
         return_trajectory: bool = True,
         guidance: Optional[GuidanceConfig] = None,
         sde: Optional[SDEConfig] = None,
-        branch: Optional[BranchConfig] = None,
         progress: bool = True,
+        return_q_chem: bool = False,
+        return_chemistry_single: bool = False,
+        return_chemistry_pair: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Generate structures by integrating the flow.
 
         Args:
             data: Processed system data (unbatched), as returned by
-                run_inference.load_system_data
+                equiflex.inference.process.load_system_data
             num_samples: Number of samples to generate. Ignored if seed is a list.
             num_steps: Number of Euler integration steps
             schedule: 'uniform' or 'log'
@@ -410,15 +326,6 @@ class FlowMatchingSampler:
             B = num_samples if num_samples is not None else 10
             seeds = None
 
-        branching = branch is not None and branch.enabled and branch.factor > 1
-        if branching and return_trajectory:
-            raise ValueError(
-                "branching changes the batch size mid-path, so a single stacked "
-                "trajectory tensor cannot be returned; call with "
-                "return_trajectory=False"
-            )
-        branched = False
-
         data = {
             k: v.to(self.device) if isinstance(v, torch.Tensor) else v
             for k, v in data.items()
@@ -434,7 +341,7 @@ class FlowMatchingSampler:
         rec_cb_mask_3d = batch["rec_cb_mask"].unsqueeze(-1)  # [B, N_rec, 1]
         rec_fixed_mask_3d = (
             rec_backbone_mask_3d + rec_cb_mask_3d
-        )  # backbone + CB frozen
+        ).clamp(max=1.0)  # backbone + CB frozen
         # Missing atoms hold placeholder coordinates: never move them either.
         rec_missing_mask_3d = batch["rec_missing_mask"].unsqueeze(-1).float()
         rec_frozen_3d = torch.clamp(rec_fixed_mask_3d + rec_missing_mask_3d, max=1.0)
@@ -476,52 +383,6 @@ class FlowMatchingSampler:
             lig_trajectory = [lig_coords.cpu().clone()]
 
         for i in tqdm(range(num_steps), desc="Integrating flow", disable=not progress):
-            if branching and not branched and float(timesteps[i]) >= branch.at_t:
-                with record_function("flex::branch"):
-                    n_extra = B * (branch.factor - 1)
-                    rot = _random_rotations(
-                        n_extra, branch.max_rot_deg, self.device, lig_coords.dtype
-                    )
-                    extra = lig_coords.repeat(branch.factor - 1, 1, 1)
-                    centroid = extra.mean(dim=1, keepdim=True)
-                    trans = (
-                        torch.randn(n_extra, 3, device=self.device, dtype=extra.dtype)
-                        * branch.trans_sigma
-                    )
-                    extra = (
-                        torch.einsum("nij,naj->nai", rot, extra - centroid)
-                        + centroid
-                        + trans.unsqueeze(1)
-                    )
-                    lig_coords = torch.cat([lig_coords, extra], dim=0)
-                    rec_coords = rec_coords.repeat(branch.factor, 1, 1)
-                    B = B * branch.factor
-                    batch = {
-                        k: v.to(self.device)
-                        for k, v in self._build_batch(data, B).items()
-                    }
-                    rec_fixed_mask_3d = (
-                        batch["rec_backbone_mask"].unsqueeze(-1)
-                        + batch["rec_cb_mask"].unsqueeze(-1)
-                    )
-                    rec_frozen_3d = torch.clamp(
-                        rec_fixed_mask_3d
-                        + batch["rec_missing_mask"].unsqueeze(-1).float(),
-                        max=1.0,
-                    )
-                    if guidance_engine is not None:
-                        guidance_engine = TweedieGuidance(
-                            config=guidance,
-                            batch=batch,
-                            rec_fixed_mask_3d=rec_fixed_mask_3d,
-                            device=self.device,
-                            rec_torsion_indices=data.get("rec_sp2_torsion_indices"),
-                            lig_torsion_indices=data.get("lig_sp2_torsion_indices"),
-                            lig_chiral_indices=data.get("lig_chiral_indices"),
-                        )
-                    if seeds is not None:
-                        seeds = [s for _ in range(branch.factor) for s in seeds]
-                    branched = True
             t = timesteps[i].expand(B)
             dt = timesteps[i + 1] - timesteps[i]
 
@@ -560,56 +421,35 @@ class FlowMatchingSampler:
                 rec_x1_raw = rec_coords + one_minus_t0 * rec_flow
                 lig_x1_raw = lig_coords + one_minus_t0 * lig_flow
 
-            # cov-A physics guidance on the clean x_1 estimate (paper Sec 3.3).
+            # cov-A physics guidance on the clean x_1 estimate
             if guidance_engine is not None and guidance_engine.is_active(t):
                 with record_function("flex::guidance"):
                     one_minus_t_true = (1 - t).view(B, 1, 1)
                     rec_x1_hat = rec_coords + one_minus_t_true * rec_flow
                     lig_x1_hat = lig_coords + one_minus_t_true * lig_flow
 
-                    # Snap fixed atoms (backbone + CB) back to their actual positions —
-                    # rec_coords for them is GT due to per-step projection. Without this,
-                    # free atoms' bond/vdW gradients are anchored to drifted fixed neighbors.
+                    # Snap fixed atoms (backbone + CB) back to their actual positions.
                     rec_x1_hat = (
                         rec_fixed_mask_3d * rec_coords
                         + (1 - rec_fixed_mask_3d) * rec_x1_hat
                     )
 
-                    if guidance.sim_mc_guidance:
-                        # Gradient-free: correct x_1, convert back through the Tweedie map.
-                        one_minus_t_denom = one_minus_t_true.clamp(
-                            min=guidance.one_minus_t_min
-                        )
-                        rec_x1_hat, lig_x1_hat = guidance_engine.sim_mc_correct(
-                            rec_x1_hat, lig_x1_hat
-                        )
-                        rec_flow = (rec_x1_hat - rec_coords) / one_minus_t_denom
-                        lig_flow = (lig_x1_hat - lig_coords) / one_minus_t_denom
-                    else:
-                        # cov-A: add the guidance VF directly to the predicted velocity.
-                        rec_g, lig_g = guidance_engine.guidance_velocity(
-                            rec_x1_hat, lig_x1_hat, t
-                        )
-                        rec_flow = rec_flow + rec_g
-                        lig_flow = lig_flow + lig_g
+                    rec_g, lig_g = guidance_engine.guidance_velocity(
+                        rec_x1_hat, lig_x1_hat, t
+                    )
+                    rec_flow = rec_flow + rec_g
+                    lig_flow = lig_flow + lig_g
 
             # Backbone + CB (and missing atoms) stay fixed; only other sidechain and ligand move
             with record_function("flex::coord_update"):
                 rec_coords = rec_coords + rec_flow * dt * (1 - rec_frozen_3d)
                 lig_coords = lig_coords + lig_flow * dt
 
-            # Drift-free SDE perturbation with the exact step variance
-            # int_{t0}^{t1} 2*sigma*w(s) ds, w(s) = (1-s)/(s+eps_w), t1 capped at
-            # w_cutoff. sigma=0 or t0>=w_cutoff -> no noise.
-            # Never on the final step: nothing runs after it, so that noise would
-            # be an uncorrected random kick on the returned coordinates — no
-            # velocity update and no guidance to absorb it.
             is_last_step = i == num_steps - 1
             if (
                 sde is not None and sde.enabled and sde.sigma > 0
                 and sde.score_drift and not is_last_step
             ):
-                # Marginal-preserving OU step at t1 (see SDEConfig docstring).
                 t0 = float(timesteps[i])
                 t1 = float(timesteps[i + 1])
                 c = sde.sigma * np.log((t1 + sde.eps_w) / (t0 + sde.eps_w))
@@ -654,15 +494,62 @@ class FlowMatchingSampler:
             "backbone_com": data["_backbone_com"].cpu(),
             "seeds": seeds,
         }
+        if return_q_chem or return_chemistry_single:
+            n_rec_single = int(data["_n_rec"])
+            q_single = q_chem[0].detach().to(dtype=torch.float16)
+            if return_q_chem:
+                results["q_chem"] = q_single.cpu()
+                results["n_rec"] = n_rec_single
+            if return_chemistry_single:
+                # Shared across all B poses; snatched directly from forward_chemistry
+                # so PMF-MDN scoring needs zero extra backbone forward passes.
+                results["rec_q_chem"] = q_single[:n_rec_single]
+                results["lig_q_chem"] = q_single[n_rec_single:]
 
-        # Record the same final-coordinate physics energy used by guidance so
-        # downstream ranking/reporting does not have to reconstruct its context.
+        if return_chemistry_pair:
+            n_rec_pair = int(data["_n_rec"])
+            results["cross_p_chem"] = (
+                p_chem[0, n_rec_pair:, :n_rec_pair]
+                .detach()
+                .to(device="cpu", dtype=torch.float16)
+            )
+
+        # Always compute final-pose physics energy so PMF-Hybrid scoring and
+        # summary reporting have results["physics_loss"] regardless of whether
+        # sampling-time Tweedie guidance was enabled.
+        with torch.no_grad():
+            eval_engine = guidance_engine
+            if eval_engine is None:
+                rec_cm = batch["rec_constraint_matrix"]
+                lig_cm = batch["lig_constraint_matrix"]
+                rec_bf = batch["rec_bond_feats"].abs().sum(-1) > 0
+                lig_bf = batch["lig_bond_feats"].abs().sum(-1) > 0
+                has_bounds = True
+                for cm_part, bf_part in ((rec_cm, rec_bf), (lig_cm, lig_bf)):
+                    if bool(bf_part.any()):
+                        cm_sq = cm_part.squeeze(-1) if cm_part.ndim == 4 else cm_part
+                        if not bool(((cm_sq > 0) & bf_part).any()):
+                            has_bounds = False
+                            break
+                eval_cfg = (
+                    GuidanceConfig()
+                    if has_bounds
+                    else GuidanceConfig(bond_coef=0.0, angle_coef=0.0)
+                )
+                eval_engine = TweedieGuidance(
+                    config=eval_cfg,
+                    batch=batch,
+                    rec_fixed_mask_3d=rec_fixed_mask_3d,
+                    device=self.device,
+                    rec_torsion_indices=data.get("rec_sp2_torsion_indices"),
+                    lig_torsion_indices=data.get("lig_sp2_torsion_indices"),
+                    lig_chiral_indices=data.get("lig_chiral_indices"),
+                )
+            final_x = torch.cat([rec_coords, lig_coords], dim=1)
+            final_ctx = eval_engine._context(final_x)
+            results["physics_loss"] = eval_engine._physics_energy(final_ctx).cpu()
+
         if guidance_engine is not None:
-            with torch.no_grad():
-                final_x = torch.cat([rec_coords, lig_coords], dim=1)
-                final_ctx = guidance_engine._context(final_x)
-                results["physics_loss"] = guidance_engine._physics_energy(final_ctx).cpu()
-
             clip_frac = guidance_engine.clip_fraction()
             if clip_frac is not None:
                 results["guidance_clip_fraction"] = clip_frac

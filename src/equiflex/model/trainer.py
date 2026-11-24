@@ -143,7 +143,7 @@ class FlexTrainer(pl.LightningModule):
         # materialized on first training step (device known then).
         self._loss_keys = (
             'total', 'flow', 'bond_length', 'bond_angle',
-            'vdw', 'vdw_active', 'vdw_max', 'hbond', 'torsion', 'chiral',
+            'vdw', 'hbond', 'torsion', 'chiral',
         )
         self._loss_accum: Dict[str, torch.Tensor] = {}
         self._loss_count = 0
@@ -234,10 +234,8 @@ class FlexTrainer(pl.LightningModule):
         rec_x_1 = batch['rec_atom_coords_gt']
         lig_x_1 = batch['lig_atom_coords_gt']
 
-        # Backbone mask: 1 for backbone atoms, 0 for sidechain
-        rec_backbone_mask = batch.get('rec_backbone_mask')
-        # rec_uid_vec may be [1, N_rec] (single-system) or [S, N_rec]
-        # (padded multi-system). Expand/index it to the timestep batch.
+        rec_backbone_mask = batch['rec_backbone_mask']
+        rec_cb_mask = batch['rec_cb_mask']
         rec_uid_vec = batch['rec_uid_vec']
         sys_idx = batch.get('system_index_per_timestep')
         if sys_idx is not None and rec_uid_vec.shape[0] != B:
@@ -245,79 +243,45 @@ class FlexTrainer(pl.LightningModule):
         elif rec_uid_vec.shape[0] == 1 and B > 1:
             rec_uid_vec = rec_uid_vec.expand(B, -1)
 
-        if rec_backbone_mask is not None:
-            backbone_mask_3d = rec_backbone_mask.unsqueeze(-1)  # [B, N_rec, 1]
-            rec_cb_mask = batch.get('rec_cb_mask')
-            cb_mask_3d = rec_cb_mask.unsqueeze(-1) if rec_cb_mask is not None else torch.zeros_like(backbone_mask_3d)
+        backbone_mask_3d = rec_backbone_mask.unsqueeze(-1)  # [B, N_rec, 1]
+        cb_mask_3d = rec_cb_mask.unsqueeze(-1)
 
-            # Global backbone COM for centering; missing atoms hold 0-placeholders.
-            com_mask = rec_backbone_mask
-            rec_missing_mask = batch.get('rec_missing_mask')
-            if rec_missing_mask is not None:
-                com_mask = rec_backbone_mask * (~rec_missing_mask.bool())
-            backbone_coords_sum = (com_mask.unsqueeze(-1) * rec_x_1).sum(dim=1, keepdim=True)  # [B, 1, 3]
-            backbone_count = com_mask.sum(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1.0)  # [B, 1, 1]
-            global_backbone_com = backbone_coords_sum / backbone_count  # [B, 1, 3]
+        # Global backbone COM for centering; missing atoms hold 0-placeholders.
+        com_mask = rec_backbone_mask
+        rec_missing_mask = batch.get('rec_missing_mask')
+        if rec_missing_mask is not None:
+            com_mask = rec_backbone_mask * (~rec_missing_mask.bool())
+        backbone_coords_sum = (com_mask.unsqueeze(-1) * rec_x_1).sum(dim=1, keepdim=True)
+        backbone_count = com_mask.sum(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1.0)
+        global_backbone_com = backbone_coords_sum / backbone_count
 
-            rec_x_1 = rec_x_1 - global_backbone_com
-            lig_x_1 = lig_x_1 - global_backbone_com
+        rec_x_1 = rec_x_1 - global_backbone_com
+        lig_x_1 = lig_x_1 - global_backbone_com
 
-            # CB placement: compute ideal CB from backbone N, CA, C per residue
-            bai = batch.get('rec_backbone_atom_indices')
-            if bai is not None:
-                n_idx = bai['n_idx'].to(device)    # [n_residues]
-                ca_idx = bai['ca_idx'].to(device)   # [n_residues]
-                c_idx = bai['c_idx'].to(device)     # [n_residues]
-                is_gly = bai['is_gly'].to(device)   # [n_residues]
+        bai = batch['rec_backbone_atom_indices']
+        n_idx = bai['n_idx'].to(device)
+        ca_idx = bai['ca_idx'].to(device)
+        c_idx = bai['c_idx'].to(device)
+        is_gly = bai['is_gly'].to(device)
 
-                # Index backbone coords: rec_x_1 is [B, N_rec, 3], indices are system-level
-                n_coords = rec_x_1[:, n_idx]    # [B, n_residues, 3]
-                ca_coords = rec_x_1[:, ca_idx]  # [B, n_residues, 3]
-                c_coords = rec_x_1[:, c_idx]    # [B, n_residues, 3]
+        n_coords = rec_x_1[:, n_idx]
+        ca_coords = rec_x_1[:, ca_idx]
+        c_coords = rec_x_1[:, c_idx]
 
-                cb_ideal = place_cb_ideal(n_coords, ca_coords, c_coords)  # [B, n_residues, 3]
+        cb_ideal = place_cb_ideal(n_coords, ca_coords, c_coords)
+        gly_mask = is_gly.unsqueeze(0).unsqueeze(-1)
+        cb_center = torch.where(gly_mask, ca_coords, cb_ideal)
+        atom_noise_center = torch.gather(
+            cb_center, 1,
+            rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3),
+        )
 
-                # For GLY: fall back to CA position as noise center
-                gly_mask = is_gly.unsqueeze(0).unsqueeze(-1)  # [1, n_residues, 1]
-                cb_center = torch.where(gly_mask, ca_coords, cb_ideal)  # [B, n_residues, 3]
+        sc_sigma = self.config.model.sidechain_prior_sigma
+        lig_sigma = self.config.model.ligand_prior_sigma
+        rec_noise = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma + atom_noise_center
 
-                atom_noise_center = torch.gather(
-                    cb_center, 1,
-                    rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                )  # [B, N_rec, 3]
-            else:
-                # Fallback: per-residue backbone COM (old behavior)
-                n_residues = rec_uid_vec.max().item() + 1
-                weighted_coords = backbone_mask_3d * rec_x_1
-                residue_backbone_sum = torch.zeros(B, n_residues, 3, device=device, dtype=rec_x_1.dtype)
-                residue_backbone_count = torch.zeros(B, n_residues, 1, device=device, dtype=rec_x_1.dtype)
-                uid_expanded = rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                uid_count = rec_uid_vec.unsqueeze(-1)
-                residue_backbone_sum.scatter_add_(1, uid_expanded, weighted_coords)
-                residue_backbone_count.scatter_add_(1, uid_count, backbone_mask_3d)
-                residue_backbone_count = residue_backbone_count.clamp(min=1.0)
-                residue_backbone_com = residue_backbone_sum / residue_backbone_count
-                atom_noise_center = torch.gather(
-                    residue_backbone_com, 1,
-                    rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                )
-
-            sc_sigma = self.config.model.sidechain_prior_sigma
-            lig_sigma = self.config.model.ligand_prior_sigma
-            # Sidechain noise: N(CB center, sc_sigma^2)
-            rec_noise = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma + atom_noise_center
-
-            # Backbone + CB stay at GT, rest from noise
-            fixed_mask = backbone_mask_3d + cb_mask_3d  # both fixed
-            rec_x_0 = fixed_mask * rec_x_1 + (1 - fixed_mask) * rec_noise
-        else:
-            sc_sigma = self.config.model.sidechain_prior_sigma
-            lig_sigma = self.config.model.ligand_prior_sigma
-            # No backbone mask: center by receptor COM and noise from origin
-            global_com = rec_x_1.mean(dim=1, keepdim=True)
-            rec_x_1 = rec_x_1 - global_com
-            lig_x_1 = lig_x_1 - global_com
-            rec_x_0 = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma
+        fixed_mask = torch.clamp(backbone_mask_3d + cb_mask_3d, max=1.0)
+        rec_x_0 = fixed_mask * rec_x_1 + (1 - fixed_mask) * rec_noise
 
         # Ligand noise: N(backbone_COM, lig_sigma^2) (origin after centering)
         lig_x_0 = torch.randn(lig_x_1.shape, device=device, dtype=lig_x_1.dtype) * lig_sigma
@@ -708,16 +672,9 @@ class FlexTrainer(pl.LightningModule):
             self.log('global_step', float(self.global_step), on_step=True, on_epoch=False, batch_size=B, logger=True, sync_dist=sync_dist)
 
             attn_stats = losses.get('attn_stats')
-            if attn_stats is not None:
-                if 'atom_entropy' in attn_stats:
-                    self.log('train/attn_atom_entropy', attn_stats['atom_entropy'].item(),
-                             on_step=True, on_epoch=False, batch_size=B, logger=True, sync_dist=sync_dist)
-                if 'eva_entropy' in attn_stats:
-                    self.log('train/attn_eva_entropy', attn_stats['eva_entropy'].item(),
-                             on_step=True, on_epoch=False, batch_size=B, logger=True, sync_dist=sync_dist)
-                if 'geo_entropy' in attn_stats:
-                    self.log('train/attn_geo_entropy', attn_stats['geo_entropy'].item(),
-                             on_step=True, on_epoch=False, batch_size=B, logger=True, sync_dist=sync_dist)
+            if attn_stats is not None and 'geo_entropy' in attn_stats:
+                self.log('train/attn_geo_entropy', attn_stats['geo_entropy'].item(),
+                         on_step=True, on_epoch=False, batch_size=B, logger=True, sync_dist=sync_dist)
 
             # Reset accumulators in-place (keeps tensors on GPU, no realloc).
             for key in self._loss_accum:
@@ -846,7 +803,7 @@ class FlexTrainer(pl.LightningModule):
         B = self._effective_batch_size(batch)
 
         sync_dist = getattr(self.trainer, "world_size", 1) > 1
-        for key in ('total', 'flow', 'bond_length', 'bond_angle', 'vdw', 'vdw_active', 'vdw_max', 'hbond', 'torsion', 'chiral'):
+        for key in ('total', 'flow', 'bond_length', 'bond_angle', 'vdw', 'hbond', 'torsion', 'chiral'):
             prog = key == 'total'
             self.log(f'val/{key}_loss', losses.get(key, 0), on_step=False, on_epoch=True,
                      prog_bar=prog, batch_size=B, sync_dist=sync_dist)
@@ -859,7 +816,7 @@ class FlexTrainer(pl.LightningModule):
         B = self._effective_batch_size(batch)
 
         sync_dist = getattr(self.trainer, "world_size", 1) > 1
-        for key in ('total', 'flow', 'bond_length', 'bond_angle', 'vdw', 'vdw_active', 'vdw_max', 'hbond', 'torsion', 'chiral'):
+        for key in ('total', 'flow', 'bond_length', 'bond_angle', 'vdw', 'hbond', 'torsion', 'chiral'):
             self.log(f'test/{key}_loss', losses.get(key, 0), on_step=False, on_epoch=True,
                      batch_size=B, sync_dist=sync_dist)
 
@@ -896,85 +853,50 @@ class FlexTrainer(pl.LightningModule):
         rec_x_1 = batch['rec_atom_coords_gt'].clone()
         lig_x_1 = batch['lig_atom_coords_gt'].clone()
 
-        rec_backbone_mask = batch.get('rec_backbone_mask')
-        rec_cb_mask = batch.get('rec_cb_mask')
+        rec_backbone_mask = batch['rec_backbone_mask']
+        rec_cb_mask = batch['rec_cb_mask']
         rec_uid_vec = batch['rec_uid_vec']
         if rec_uid_vec.shape[0] == 1 and B > 1:
             rec_uid_vec = rec_uid_vec.expand(B, -1)
 
-        if rec_backbone_mask is not None:
-            rec_backbone_mask_3d = rec_backbone_mask.unsqueeze(-1)  # [B, N_rec, 1]
-            rec_cb_mask_3d = rec_cb_mask.unsqueeze(-1) if rec_cb_mask is not None else torch.zeros_like(rec_backbone_mask_3d)
+        rec_backbone_mask_3d = rec_backbone_mask.unsqueeze(-1)
+        rec_cb_mask_3d = rec_cb_mask.unsqueeze(-1)
 
-            # Global backbone COM for centering; missing atoms hold 0-placeholders.
-            com_mask = rec_backbone_mask
-            rec_missing_mask = batch.get('rec_missing_mask')
-            if rec_missing_mask is not None:
-                com_mask = rec_backbone_mask * (~rec_missing_mask.bool())
-            backbone_coords_sum = (com_mask.unsqueeze(-1) * rec_x_1).sum(dim=1, keepdim=True)  # [B, 1, 3]
-            backbone_count = com_mask.sum(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1.0)  # [B, 1, 1]
-            global_backbone_com = backbone_coords_sum / backbone_count  # [B, 1, 3]
+        com_mask = rec_backbone_mask
+        rec_missing_mask = batch.get('rec_missing_mask')
+        if rec_missing_mask is not None:
+            com_mask = rec_backbone_mask * (~rec_missing_mask.bool())
+        backbone_coords_sum = (com_mask.unsqueeze(-1) * rec_x_1).sum(dim=1, keepdim=True)
+        backbone_count = com_mask.sum(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1.0)
+        global_backbone_com = backbone_coords_sum / backbone_count
 
-            rec_x_1 = rec_x_1 - global_backbone_com
-            lig_x_1 = lig_x_1 - global_backbone_com
+        rec_x_1 = rec_x_1 - global_backbone_com
+        lig_x_1 = lig_x_1 - global_backbone_com
 
-            # Match _prepare_flow_matching: sidechain noise is centered at ideal CB
-            # when backbone atom indices are available, else per-residue backbone COM.
-            bai = batch.get('rec_backbone_atom_indices')
-            if bai is not None:
-                n_idx = bai['n_idx'].to(device)
-                ca_idx = bai['ca_idx'].to(device)
-                c_idx = bai['c_idx'].to(device)
-                is_gly = bai['is_gly'].to(device)
+        bai = batch['rec_backbone_atom_indices']
+        n_idx = bai['n_idx'].to(device)
+        ca_idx = bai['ca_idx'].to(device)
+        c_idx = bai['c_idx'].to(device)
+        is_gly = bai['is_gly'].to(device)
 
-                n_coords = rec_x_1[:, n_idx]
-                ca_coords = rec_x_1[:, ca_idx]
-                c_coords = rec_x_1[:, c_idx]
+        n_coords = rec_x_1[:, n_idx]
+        ca_coords = rec_x_1[:, ca_idx]
+        c_coords = rec_x_1[:, c_idx]
 
-                cb_ideal = place_cb_ideal(n_coords, ca_coords, c_coords)
-                gly_mask = is_gly.unsqueeze(0).unsqueeze(-1)
-                atom_noise_center_by_res = torch.where(gly_mask, ca_coords, cb_ideal)
-                atom_noise_center = torch.gather(
-                    atom_noise_center_by_res, 1,
-                    rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                )
-            else:
-                n_residues = rec_uid_vec.max().item() + 1
-                weighted_coords = rec_backbone_mask_3d * rec_x_1
+        cb_ideal = place_cb_ideal(n_coords, ca_coords, c_coords)
+        gly_mask = is_gly.unsqueeze(0).unsqueeze(-1)
+        atom_noise_center_by_res = torch.where(gly_mask, ca_coords, cb_ideal)
+        atom_noise_center = torch.gather(
+            atom_noise_center_by_res, 1,
+            rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3),
+        )
 
-                residue_backbone_sum = torch.zeros(B, n_residues, 3, device=device, dtype=rec_x_1.dtype)
-                residue_backbone_count = torch.zeros(B, n_residues, 1, device=device, dtype=rec_x_1.dtype)
+        sc_sigma = self.config.model.sidechain_prior_sigma
+        lig_sigma = self.config.model.ligand_prior_sigma
+        rec_noise = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma + atom_noise_center
 
-                uid_expanded = rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                uid_count = rec_uid_vec.unsqueeze(-1)
-
-                residue_backbone_sum.scatter_add_(1, uid_expanded, weighted_coords)
-                residue_backbone_count.scatter_add_(1, uid_count, rec_backbone_mask_3d)
-
-                residue_backbone_count = residue_backbone_count.clamp(min=1.0)
-                residue_backbone_com = residue_backbone_sum / residue_backbone_count
-                atom_noise_center = torch.gather(
-                    residue_backbone_com, 1,
-                    rec_uid_vec.unsqueeze(-1).expand(-1, -1, 3)
-                )
-
-            sc_sigma = self.config.model.sidechain_prior_sigma
-            lig_sigma = self.config.model.ligand_prior_sigma
-            rec_noise = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma + atom_noise_center
-
-            # Backbone + CB stay at GT, rest from centered noise.
-            fixed_mask_3d = torch.clamp(rec_backbone_mask_3d + rec_cb_mask_3d, max=1.0)
-            rec_x_0 = fixed_mask_3d * rec_x_1 + (1 - fixed_mask_3d) * rec_noise
-        else:
-            sc_sigma = self.config.model.sidechain_prior_sigma
-            lig_sigma = self.config.model.ligand_prior_sigma
-            # No backbone mask: center by receptor COM and noise from origin
-            global_com = rec_x_1.mean(dim=1, keepdim=True)
-            rec_x_1 = rec_x_1 - global_com
-            lig_x_1 = lig_x_1 - global_com
-            rec_x_0 = torch.randn(rec_x_1.shape, device=device, dtype=rec_x_1.dtype) * sc_sigma
-            rec_backbone_mask_3d = None
-            fixed_mask_3d = None
+        fixed_mask_3d = torch.clamp(rec_backbone_mask_3d + rec_cb_mask_3d, max=1.0)
+        rec_x_0 = fixed_mask_3d * rec_x_1 + (1 - fixed_mask_3d) * rec_noise
 
         # Ligand noise: N(backbone_COM, lig_sigma^2) (origin after centering)
         lig_x_0 = torch.randn(lig_x_1.shape, device=device, dtype=lig_x_1.dtype) * lig_sigma
@@ -1326,26 +1248,9 @@ class RMSDEvaluationCallback(Callback):
         unimol_emb = torch.load(system_path / 'unimol_embeddings.pt', weights_only=False)
         validate_cached_unimol(system_path, ligand_feats, unimol_emb)
 
-        rec_backbone_mask = pocket_feats.get('backbone_mask', None)
-        if rec_backbone_mask is None:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_backbone_mask = torch.zeros(n_atoms, dtype=torch.float32)
-
-        # CB mask (sidechain root; fixed during generation alongside backbone)
-        rec_cb_mask = pocket_feats.get('cb_mask', None)
-        if rec_cb_mask is None:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_cb_mask = torch.zeros(n_atoms, dtype=torch.float32)
-        elif isinstance(rec_cb_mask, np.ndarray):
-            rec_cb_mask = torch.from_numpy(rec_cb_mask).float()
-
-        rec_missing_mask = pocket_feats.get('missing_mask', None)
-        if rec_missing_mask is not None:
-            if isinstance(rec_missing_mask, np.ndarray):
-                rec_missing_mask = torch.from_numpy(rec_missing_mask).bool()
-        else:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_missing_mask = torch.zeros(n_atoms, dtype=torch.bool)
+        rec_backbone_mask = torch.as_tensor(pocket_feats['backbone_mask'], dtype=torch.float32)
+        rec_cb_mask = torch.as_tensor(pocket_feats['cb_mask'], dtype=torch.float32)
+        rec_missing_mask = torch.as_tensor(pocket_feats['missing_mask'], dtype=torch.bool)
 
         rec_coords_gt = pocket_feats['coords']
         lig_coords_gt = ligand_feats['coords']
@@ -1363,16 +1268,25 @@ class RMSDEvaluationCallback(Callback):
         N_lig = ligand_feats['atom_features'].shape[0]
         N_rec_tokens = esm_emb.shape[0]
 
+        rec_constraint_matrix = torch.as_tensor(pocket_feats['constraint_matrix'], dtype=torch.float32)
+        if rec_constraint_matrix.ndim == 2:
+            rec_constraint_matrix = rec_constraint_matrix.unsqueeze(-1)
+
+        lig_constraint_matrix = torch.as_tensor(ligand_feats['constraint_matrix'], dtype=torch.float32)
+        if lig_constraint_matrix.ndim == 2:
+            lig_constraint_matrix = lig_constraint_matrix.unsqueeze(-1)
+
         batch = {
             'rec_atom_feats': pocket_feats['atom_features'].unsqueeze(0),
             'rec_atom_coords_gt': rec_coords_gt_centered.unsqueeze(0),
             'rec_atom_ref_coords': pocket_feats['ref_coords'].unsqueeze(0),
-            'rec_constraint_matrix': pocket_feats.get('constraint_matrix', None),
+            'rec_constraint_matrix': rec_constraint_matrix.unsqueeze(0),
             'rec_bond_feats': pocket_feats['bond_features'].unsqueeze(0),
             'rec_uid_vec': pocket_feats['residue_uid_vec'].unsqueeze(0),
             'rec_backbone_mask': rec_backbone_mask.unsqueeze(0),
             'rec_cb_mask': rec_cb_mask.unsqueeze(0),
             'rec_missing_mask': rec_missing_mask.unsqueeze(0),
+            'rec_backbone_atom_indices': pocket_feats['backbone_atom_indices'],
             'esm_embeddings': esm_emb.unsqueeze(0),
             'rec_atom_mask': torch.ones(1, N_rec, dtype=torch.bool),
             'rec_token_mask': torch.ones(1, N_rec_tokens, dtype=torch.bool),
@@ -1380,37 +1294,12 @@ class RMSDEvaluationCallback(Callback):
             'lig_atom_feats': ligand_feats['atom_features'].unsqueeze(0),
             'lig_atom_coords_gt': lig_coords_gt_centered.unsqueeze(0),
             'lig_atom_ref_coords': ligand_feats['ref_coords'].unsqueeze(0),
-            'lig_constraint_matrix': ligand_feats.get('constraint_matrix', None),
+            'lig_constraint_matrix': lig_constraint_matrix.unsqueeze(0),
             'lig_bond_feats': ligand_feats['bond_features'].unsqueeze(0),
             'lig_uid_vec': ligand_feats['ligand_uid_vec'].unsqueeze(0),
             'unimol_embeddings': unimol_emb.unsqueeze(0),
             'lig_atom_mask': torch.ones(1, N_lig, dtype=torch.bool),
         }
-
-        # Ensure constraint matrices exist and have shape [1, N, N, 1]
-        rec_constraint_matrix = batch['rec_constraint_matrix']
-        if rec_constraint_matrix is None:
-            rec_constraint_matrix = torch.zeros(N_rec, N_rec, 1, dtype=torch.float32)
-        elif isinstance(rec_constraint_matrix, np.ndarray):
-            rec_constraint_matrix = torch.from_numpy(rec_constraint_matrix).float()
-        if rec_constraint_matrix.ndim == 2:
-            rec_constraint_matrix = rec_constraint_matrix.unsqueeze(-1)
-        batch['rec_constraint_matrix'] = rec_constraint_matrix.unsqueeze(0)
-
-        lig_constraint_matrix = batch['lig_constraint_matrix']
-        if lig_constraint_matrix is None:
-            lig_constraint_matrix = torch.zeros(N_lig, N_lig, 1, dtype=torch.float32)
-        elif isinstance(lig_constraint_matrix, np.ndarray):
-            lig_constraint_matrix = torch.from_numpy(lig_constraint_matrix).float()
-        if lig_constraint_matrix.ndim == 2:
-            lig_constraint_matrix = lig_constraint_matrix.unsqueeze(-1)
-        batch['lig_constraint_matrix'] = lig_constraint_matrix.unsqueeze(0)
-
-        # Per-residue backbone atom indices for CB-ideal noise centering
-        # (must match training-time noise distribution in _prepare_flow_matching).
-        bai = pocket_feats.get('backbone_atom_indices', None)
-        if bai is not None:
-            batch['rec_backbone_atom_indices'] = bai
 
         # Move to device (handle nested dict for backbone_atom_indices).
         out = {}
@@ -1619,118 +1508,3 @@ class RMSDEvaluationCallback(Callback):
             if ema_callback is not None and ema_callback.ema is not None:
                 ema_callback.ema.restore(pl_module.model)
 
-
-class WandBWatchCallback(Callback):
-    """Callback to set up wandb.watch for gradient/parameter logging."""
-
-    def __init__(self, log: str = 'gradients', log_freq: int = 1000):
-        super().__init__()
-        self.log_freq = log_freq
-        
-        if log is not None:
-            log = str(log).strip().lower()
-            
-        if log not in {'gradients', 'parameters', 'all'}:
-            log = None
-            
-        # RENAME variable to avoid collision with self.log() method
-        self.watch_mode = log
-
-    def on_fit_start(self, trainer, pl_module):
-        if self.watch_mode is None:
-            return
-
-        if trainer.logger is not None and hasattr(trainer.logger, 'experiment'):
-            try:
-                run = trainer.logger.experiment
-                run.watch(
-                    pl_module.model,
-                    log=self.watch_mode,  # Pass the renamed variable
-                    log_freq=self.log_freq,
-                )
-            except ValueError as e:
-                print(f"Warning: Failed to initialize wandb.watch with log='{self.watch_mode}'. Error: {e}")
-            except Exception as e:
-                print(f"Warning: An unexpected error occurred in WandBWatchCallback: {e}")
-
-
-def get_trainer(config: FullConfig) -> pl.Trainer:
-    """
-    Create PyTorch Lightning trainer with appropriate callbacks.
-
-    Args:
-        config: FullConfig instance with all training parameters
-
-    Returns:
-        pl.Trainer instance
-    """
-    from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, ModelSummary
-    from pytorch_lightning.loggers import WandbLogger
-
-    train_cfg = config.training
-    log_cfg = config.logging
-    ema_cfg = config.ema
-
-    callbacks = []
-
-    checkpoint_callback = ModelCheckpoint(
-        dirpath=f'{log_cfg.checkpoint_dir}/{log_cfg.wandb_run_name or "flex"}',
-        filename='{step}-{val/total_loss:.4f}',
-        save_top_k=log_cfg.save_top_k,
-        monitor='val/total_loss',
-        mode='min',
-        save_last=True,
-        every_n_train_steps=log_cfg.checkpoint_every_n_steps,
-    )
-    callbacks.append(checkpoint_callback)
-
-    lr_monitor = LearningRateMonitor(logging_interval='step')
-    callbacks.append(lr_monitor)
-    
-    model_summary = ModelSummary(max_depth=2)
-    callbacks.append(model_summary)
-
-    if ema_cfg.enabled:
-        ema_callback = EMACallback(decay=ema_cfg.decay)
-        callbacks.append(ema_callback)
-
-    logger = None
-    if log_cfg.use_wandb:
-        logger = WandbLogger(
-            project=log_cfg.wandb_project,
-            name=log_cfg.wandb_run_name,
-            entity=log_cfg.wandb_entity,
-            save_dir='logs',
-            config=config.to_dict(),
-            log_model=False,
-        )
-
-        if getattr(log_cfg, 'watch_model', False) and getattr(log_cfg, 'watch_log', None):
-            watch_callback = WandBWatchCallback(
-                log=log_cfg.watch_log,
-                log_freq=getattr(log_cfg, 'watch_log_freq', 1000),
-            )
-            callbacks.append(watch_callback)
-
-    # With manual optimization (use_config), Lightning forbids gradient_clip_val
-    # and accumulate_grad_batches kwargs; we apply both manually in training_step.
-    trainer_kwargs = dict(
-        max_steps=train_cfg.max_steps,
-        accelerator='gpu' if torch.cuda.is_available() else 'cpu',
-        devices=train_cfg.devices,
-        precision=train_cfg.precision,
-        val_check_interval=train_cfg.val_check_interval,
-        check_val_every_n_epoch=None,
-        log_every_n_steps=1,  # We handle custom log interval in training_step
-        callbacks=callbacks,
-        logger=logger,
-        enable_progress_bar=True,
-        enable_model_summary=False,  # Using custom ModelSummary callback
-    )
-    if not getattr(train_cfg, 'use_config', False):
-        trainer_kwargs['gradient_clip_val'] = train_cfg.gradient_clip_val
-        trainer_kwargs['accumulate_grad_batches'] = train_cfg.accumulate_grad_batches
-
-    trainer = pl.Trainer(**trainer_kwargs)
-
-    return trainer

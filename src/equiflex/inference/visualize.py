@@ -34,7 +34,7 @@ def get_residue_colors(uid_vec: np.ndarray) -> np.ndarray:
     '''Generate colors for each atom based on residue UID.'''
     unique_uids = np.unique(uid_vec)
     n_residues = len(unique_uids)
-    cmap = plt.cm.get_cmap('tab20', max(n_residues, 20))
+    cmap = plt.get_cmap('tab20')
     uid_to_idx = {uid: i % 20 for i, uid in enumerate(unique_uids)}
     colors = np.array([cmap(uid_to_idx[uid])[:3] for uid in uid_vec])
     return colors
@@ -601,14 +601,14 @@ def load_results_with_data(
     Returns:
         (results, data) where data may be None
     '''
-    results = torch.load(results_path, map_location='cpu')
+    results = torch.load(results_path, map_location='cpu', weights_only=False)
 
     data = None
     if data_path is not None:
-        data = torch.load(data_path, map_location='cpu')
+        data = torch.load(data_path, map_location='cpu', weights_only=False)
         metadata_path = Path(data_path).parent / 'metadata.pt'
         if metadata_path.exists():
-            metadata = torch.load(metadata_path, map_location='cpu')
+            metadata = torch.load(metadata_path, map_location='cpu', weights_only=False)
             data.update(metadata)
 
     return results, data

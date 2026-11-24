@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Iterator, Tuple
 import numpy as np
 import random
-import json
-from datetime import datetime
 from joblib import Parallel, delayed
 from tqdm import tqdm
 from equiflex.prep.validation import validate_cached_unimol
@@ -91,75 +89,22 @@ class FlexDataset(Dataset):
             esm_emb = entry['esm_emb']
             unimol_emb = entry['unimol_emb']
 
-        # Backbone mask: 1 = backbone (fixed), 0 = sidechain (flexible)
-        # Precomputed in pocket_features.pt during featurization
-        rec_backbone_mask = pocket_feats.get('backbone_mask', None)
-        if rec_backbone_mask is None:
-            # Fallback for old data without backbone_mask
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_backbone_mask = torch.zeros(n_atoms, dtype=torch.float32)
+        rec_backbone_mask = pocket_feats['backbone_mask'].float()
+        rec_cb_mask = pocket_feats['cb_mask'].float()
+        backbone_atom_indices = pocket_feats['backbone_atom_indices']
+        rec_missing_mask = torch.as_tensor(pocket_feats['missing_mask'], dtype=torch.bool)
 
-        # Load torsion indices if available (sp2_torsion_indices for planarity)
-        lig_torsion_indices = ligand_feats.get('sp2_torsion_indices', ligand_feats.get('torsion_indices', None))
-        if lig_torsion_indices is not None:
-            if isinstance(lig_torsion_indices, np.ndarray):
-                lig_torsion_indices = torch.from_numpy(lig_torsion_indices).long()
-        else:
-            lig_torsion_indices = torch.empty((0, 4), dtype=torch.long)
+        lig_torsion_indices = torch.as_tensor(ligand_feats['sp2_torsion_indices'], dtype=torch.long).reshape(-1, 4)
+        rec_torsion_indices = torch.as_tensor(pocket_feats['sp2_torsion_indices'], dtype=torch.long).reshape(-1, 4)
+        lig_chiral_indices = torch.as_tensor(ligand_feats['chiral_atom_indices'], dtype=torch.long).reshape(-1, 5)
 
-        # Ligand stereocentres [K, 5] (a0, a1, a2, centre, is_r); absent in
-        # featurisations predating ChiralAtomLoss.
-        lig_chiral_indices = ligand_feats.get('chiral_atom_indices', None)
-        if lig_chiral_indices is not None:
-            lig_chiral_indices = torch.as_tensor(lig_chiral_indices, dtype=torch.long).reshape(-1, 5)
-        else:
-            lig_chiral_indices = torch.empty((0, 5), dtype=torch.long)
+        rec_constraint_matrix = torch.as_tensor(pocket_feats['constraint_matrix'], dtype=torch.float32)
+        if rec_constraint_matrix.ndim == 2:
+            rec_constraint_matrix = rec_constraint_matrix.unsqueeze(-1)
 
-        rec_torsion_indices = pocket_feats.get('sp2_torsion_indices', pocket_feats.get('torsion_indices', None))
-        if rec_torsion_indices is not None:
-            if isinstance(rec_torsion_indices, np.ndarray):
-                rec_torsion_indices = torch.from_numpy(rec_torsion_indices).long()
-        else:
-            rec_torsion_indices = torch.empty((0, 4), dtype=torch.long)
-
-        # CB mask: 1 = CB atom (fixed during generation), 0 = other
-        rec_cb_mask = pocket_feats.get('cb_mask', None)
-        if rec_cb_mask is None:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_cb_mask = torch.zeros(n_atoms, dtype=torch.float32)
-
-        # Per-residue backbone atom indices for CB placement
-        backbone_atom_indices = pocket_feats.get('backbone_atom_indices', None)
-
-        # Missing mask: atoms with missing/unknown coordinates (should be excluded from loss)
-        rec_missing_mask = pocket_feats.get('missing_mask', None)
-        if rec_missing_mask is not None:
-            if isinstance(rec_missing_mask, np.ndarray):
-                rec_missing_mask = torch.from_numpy(rec_missing_mask).bool()
-        else:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_missing_mask = torch.zeros(n_atoms, dtype=torch.bool)
-
-        # Constraint matrices: default to zeros if not present
-        rec_constraint_matrix = pocket_feats.get('constraint_matrix', None)
-        if rec_constraint_matrix is None:
-            n_atoms = pocket_feats['atom_features'].shape[0]
-            rec_constraint_matrix = torch.zeros(n_atoms, n_atoms, 1, dtype=torch.float32)
-        else:
-            if isinstance(rec_constraint_matrix, np.ndarray):
-                rec_constraint_matrix = torch.from_numpy(rec_constraint_matrix).float()
-            if rec_constraint_matrix.ndim == 2:
-                rec_constraint_matrix = rec_constraint_matrix.unsqueeze(-1)
-
-        lig_constraint_matrix = ligand_feats.get('constraint_matrix', None)
-        if lig_constraint_matrix is None:
-            n_atoms = ligand_feats['atom_features'].shape[0]
-            lig_constraint_matrix = torch.zeros(n_atoms, n_atoms, 1, dtype=torch.float32)
-        else:
-            if isinstance(lig_constraint_matrix, np.ndarray):
-                lig_constraint_matrix = torch.from_numpy(lig_constraint_matrix).float()
-            if lig_constraint_matrix.ndim == 2:
-                lig_constraint_matrix = lig_constraint_matrix.unsqueeze(-1)
+        lig_constraint_matrix = torch.as_tensor(ligand_feats['constraint_matrix'], dtype=torch.float32)
+        if lig_constraint_matrix.ndim == 2:
+            lig_constraint_matrix = lig_constraint_matrix.unsqueeze(-1)
 
         return {
             # Receptor (pocket)
@@ -616,15 +561,7 @@ def get_dataloader(
 def load_split_from_csv(
     csv_path: str = 'data_v2_plinder/splits.csv',
 ) -> Tuple[List[str], List[str], List[str]]:
-    """
-    Load train/val/test splits from LP_PDBBind CSV file.
-
-    Args:
-        csv_path: Path to LP_PDBBind.csv with 'new_split' column
-
-    Returns:
-        Tuple of (train_system_ids, val_system_ids, test_system_ids)
-    """
+    """Load train/val/test splits from a PLINDER split CSV (system_id, split)."""
     import pandas as pd
 
     csv_file = Path(csv_path)
@@ -632,27 +569,17 @@ def load_split_from_csv(
         raise FileNotFoundError(f"Split CSV not found: {csv_path}")
 
     df = pd.read_csv(csv_file)
+    if 'system_id' not in df.columns or 'split' not in df.columns:
+        raise ValueError(f"Split CSV {csv_path} must contain 'system_id' and 'split' columns")
 
-    # Detect which schema the CSV uses:
-    #   v2_plinder: columns = system_id, split
-    #   LP_PDBBind: index_col=0 holds the id, split column is 'new_split'
-    split_col = 'split' if 'split' in df.columns else 'new_split'
-    if 'system_id' in df.columns:
-        id_series = df['system_id'].astype(str)
-    else:
-        df = pd.read_csv(csv_file, index_col=0)
-        id_series = df.index.astype(str)
-
-    splits = df[split_col].astype(str).str.strip()
-    ids = id_series.str.strip()
+    ids = df['system_id'].astype(str).str.strip()
+    splits = df['split'].astype(str).str.strip()
 
     train_systems = ids[splits == 'train'].tolist()
     val_systems = ids[splits == 'val'].tolist()
     test_systems = ids[splits == 'test'].tolist()
 
-    print(f"Loaded splits from {csv_path} (id_col=" +
-          ('system_id' if 'system_id' in df.columns else 'index') +
-          f", split_col={split_col})")
+    print(f"Loaded splits from {csv_path}")
     print(f"  Train: {len(train_systems)} systems")
     print(f"  Val: {len(val_systems)} systems")
     print(f"  Test: {len(test_systems)} systems")
@@ -660,183 +587,18 @@ def load_split_from_csv(
     return train_systems, val_systems, test_systems
 
 
-def load_split_from_file(
-    split_dir: str,
-) -> Tuple[List[str], List[str]]:
-    """
-    Load train/val split from pre-computed split files.
-
-    Expected files in split_dir:
-    - split_train.txt: One system ID per line
-    - split_val.txt: One system ID per line
-
-    Or:
-    - split.json: JSON with 'train' and 'test'/'val' keys
-
-    Args:
-        split_dir: Directory containing split files
-
-    Returns:
-        Tuple of (train_system_ids, val_system_ids)
-    """
-    split_path = Path(split_dir)
-
-    # Try JSON first
-    json_file = split_path / 'split.json'
-    if json_file.exists():
-        with open(json_file, 'r') as f:
-            split_data = json.load(f)
-        train_systems = split_data['train']
-        # Support both 'val' and 'test' keys
-        val_systems = split_data.get('val', split_data.get('test', []))
-        print(f"Loaded split from {json_file}")
-        print(f"  Train: {len(train_systems)} systems")
-        print(f"  Val: {len(val_systems)} systems")
-        if 'stats' in split_data:
-            stats = split_data['stats']
-            print(f"  Similarity threshold: {stats.get('similarity_threshold', 'N/A')}")
-        return train_systems, val_systems
-
-    # Try text files
-    train_file = split_path / 'split_train.txt'
-    val_file = split_path / 'split_val.txt'
-
-    if train_file.exists() and val_file.exists():
-        with open(train_file, 'r') as f:
-            train_systems = [line.strip() for line in f if line.strip()]
-        with open(val_file, 'r') as f:
-            val_systems = [line.strip() for line in f if line.strip()]
-        print(f"Loaded split from {train_file.name} and {val_file.name}")
-        print(f"  Train: {len(train_systems)} systems")
-        print(f"  Val: {len(val_systems)} systems")
-        return train_systems, val_systems
-
-    raise FileNotFoundError(
-        f"Could not find split files in {split_dir}. "
-        f"Expected either 'split.json' or "
-        f"'split_train.txt' + 'split_val.txt'"
-    )
-
-
-def split_systems_random(
-    data_dir: str = './pdbbind_data',
-    val_ratio: float = 0.05,
-    seed: int = 42,
-    log_dir: Optional[str] = None,
-) -> Tuple[List[str], List[str]]:
-    """
-    Split systems into train and validation sets using random shuffle.
-    
-    WARNING: This does NOT account for ligand similarity!
-    Use load_split_from_file() with Tanimoto-based splits for proper evaluation.
-
-    Args:
-        data_dir: Path to data directory
-        val_ratio: Fraction of systems for validation
-        seed: Random seed for reproducibility
-        log_dir: Directory to save split log file
-
-    Returns:
-        Tuple of (train_system_ids, val_system_ids)
-    """
-    data_path = Path(data_dir)
-
-    all_systems = sorted([
-        d.name for d in data_path.iterdir()
-        if d.is_dir() and d.name != 'errors' and (d / 'ligand_features.pt').exists()
-    ])
-
-    # Shuffle with fixed seed
-    rng = random.Random(seed)
-    shuffled = all_systems.copy()
-    rng.shuffle(shuffled)
-
-    n_val = max(1, int(len(shuffled) * val_ratio))
-    val_systems = shuffled[:n_val]
-    train_systems = shuffled[n_val:]
-
-    if log_dir is not None:
-        log_path = Path(log_dir)
-        log_path.mkdir(parents=True, exist_ok=True)
-
-        split_info = {
-            'timestamp': datetime.now().isoformat(),
-            'seed': seed,
-            'val_ratio': val_ratio,
-            'total_systems': len(all_systems),
-            'train_count': len(train_systems),
-            'val_count': len(val_systems),
-            'val_systems': val_systems,
-        }
-
-        log_file = log_path / 'data_split.json'
-        with open(log_file, 'w') as f:
-            json.dump(split_info, f, indent=2)
-
-        print(f"Data split logged to: {log_file}")
-
-    return train_systems, val_systems
-
-
-# Backward compatibility alias
-split_systems = split_systems_random
-
-
 def get_train_val_dataloaders(
-    data_dir: str = './pdbbind_data',
-    batch_size: int = 8,
-    num_workers: int = 4,
-    val_ratio: float = 0.05,
-    seed: int = 42,
-    log_dir: Optional[str] = None,
-    val_batches: int = 100,
+    data_dir: str = 'data_v2_plinder/trainval',
+    batch_size: int = 16,
+    num_workers: int = 16,
+    val_batches: int = 2000,
     split_csv: str = 'data_v2_plinder/splits.csv',
-    split_dir: Optional[str] = None,
     preload: bool = False,
     systems_per_batch: int = 1,
     pad_systems: bool = True,
 ) -> Tuple[DataLoader, DataLoader, List[str], List[str], List[str]]:
-    """
-    Create train and validation dataloaders.
-
-    By default, uses splits from LP_PDBBind.csv ('new_split' column).
-    If split_dir is provided, loads from pre-computed split files instead.
-
-    Args:
-        data_dir: Path to data directory
-        batch_size: Batch size (timesteps per system)
-        num_workers: Number of data loading workers
-        val_ratio: Fraction of systems for validation (only used if split_csv is None)
-        seed: Random seed for split reproducibility (only used if split_csv is None)
-        log_dir: Directory to save split log (only used if split_csv is None)
-        val_batches: Number of validation batches to use
-        split_csv: Path to LP_PDBBind.csv with 'new_split' column (default)
-        split_dir: Directory containing pre-computed split files (overrides split_csv)
-
-    Returns:
-        Tuple of (train_loader, val_loader, train_system_ids, val_system_ids, test_system_ids)
-        Note: test_system_ids will be empty because test systems are merged into training.
-    """
-    test_systems = []
-
-    if split_dir is not None:
-        # Load pre-computed Tanimoto-based split from directory
-        train_systems, val_systems = load_split_from_file(split_dir=split_dir)
-    elif split_csv is not None and Path(split_csv).exists():
-        # Load from LP_PDBBind CSV (default)
-        train_systems, val_systems, test_systems = load_split_from_csv(csv_path=split_csv)
-    else:
-        # No valid split source found - abort training
-        raise FileNotFoundError(
-            f"LP-PDBBind CSV not found at '{split_csv}' and no split_dir provided. "
-            f"Training requires a valid train-val-test split. "
-            f"Either provide a valid split_csv path or set split_dir to a directory containing split files."
-        )
-
-    # Merge test into training (external test set used elsewhere)
-    if test_systems:
-        train_systems = train_systems + test_systems
-        test_systems = []
+    """Create train and validation dataloaders from a split CSV."""
+    train_systems, val_systems, test_systems = load_split_from_csv(csv_path=split_csv)
 
     print(f"Train systems: {len(train_systems)}, Val systems: {len(val_systems)}")
 
@@ -845,7 +607,6 @@ def get_train_val_dataloaders(
     val_systems = [s for s in val_systems if (data_path / s / 'ligand_features.pt').exists()]
     print(f"After validation - Train: {len(train_systems)}, Val: {len(val_systems)}")
 
-    # Training dataloader (full epoch)
     train_loader = get_dataloader(
         data_dir=data_dir,
         batch_size=batch_size,
@@ -858,14 +619,12 @@ def get_train_val_dataloaders(
         pad_systems=pad_systems,
     )
 
-    # Validation dataloader with limited systems for faster validation
-    # Select random subset of val systems for each validation
     val_systems_subset = val_systems[:val_batches] if len(val_systems) > val_batches else val_systems
 
     val_loader = get_dataloader(
         data_dir=data_dir,
         batch_size=batch_size,
-        shuffle=True,  # Shuffle to get different systems each validation
+        shuffle=True,
         num_workers=num_workers,
         system_ids=val_systems_subset,
         preload=preload,
