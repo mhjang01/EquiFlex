@@ -116,7 +116,7 @@ runtime, `best_sample`, `best_pmf_hybrid`, and per-sample metrics.
 
 ### Sampling & scoring recipe
 
-The default v10 configuration runs 10 samples × 20 uniform Euler steps with
+The default configuration runs 10 samples × 20 uniform Euler steps with
 cov-A Tweedie physics guidance and `pmf_hybrid` pose selection:
 
 ```yaml
@@ -181,7 +181,7 @@ snatch `(rec_q_chem, lig_q_chem)` directly from that forward pass so
    subtraction $\log(p_{\text{MDN}}(d) / p_{\text{ref}}(d))_+$ over $d \le 6\,\text{Å}$
    plus a learned steric clash penalty over $r_{\text{coord}}(i)+r_{\text{coord}}(j)-d$.
 2. **Smooth pose-validity gate**: exponential gate combining pair clash severity
-   and internal/intermolecular v10 physics energy.
+   and internal/intermolecular physics energy.
 
 ## High-throughput screening
 

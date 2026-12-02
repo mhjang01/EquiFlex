@@ -9,7 +9,7 @@ batch YAML configs (``--config``):
      reference ligand, then computes ESM-3 and Uni-Mol embeddings once per
      system.
   2. **Inference + PMF-Hybrid scoring**:
-     runs unbranched EquiFlex v10 sampling (default: 40 samples, 20 uniform
+     runs unbranched EquiFlex sampling (default: 40 samples, 20 uniform
      steps, cov-A guidance scale 300.0), snatches ``q_chem`` directly from the
      Flow Matching chemistry trunk, scores all poses on GPU with ``PMF-MDN``
      (``pmf_hybrid``), computes symmetry-corrected ligand RMSD for every pose,
@@ -502,7 +502,7 @@ def run_inference_shard(
     if args.prepare_only or not todo:
         return
 
-    # Stage 2: load EquiFlex v10 sampler + PMF-MDN scorer
+    # Stage 2: load EquiFlex sampler + PMF-MDN scorer
     print(f"[{tag}] Loading model {args.checkpoint} and scorer {args.scorer_checkpoint}...", flush=True)
     ckpt = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     trainer = FlexTrainer.load_from_checkpoint(args.checkpoint, map_location='cpu')

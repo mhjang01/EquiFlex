@@ -64,7 +64,7 @@ class LoggingConfig:
     """Configuration for logging and checkpointing."""
     use_wandb: bool = False
     wandb_project: str = 'flex'
-    wandb_run_name: Optional[str] = 'v10_512'
+    wandb_run_name: Optional[str] = 'equiflex_512'
     wandb_entity: Optional[str] = None
     log_every_n_steps: int = 100
     watch_model: bool = True

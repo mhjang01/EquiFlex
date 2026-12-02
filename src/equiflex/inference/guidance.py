@@ -20,7 +20,7 @@ Key properties:
 
 The corrector reuses BondLengthLoss / BondAngleLoss / VdWHingeLoss /
 TorsionLoss / ChiralAtomLoss from equiflex.model.loss so coefficients and
-flat-bottom buffers match v10 training semantics.
+flat-bottom buffers match training semantics.
 """
 import logging
 import math
@@ -58,14 +58,14 @@ def guidance_schedule(name: str, t: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class GuidanceConfig:
-    """cov-A physics guidance hyperparameters (v10 defaults).
+    """cov-A physics guidance hyperparameters (defaults).
 
     scale (lambda prefactor) and schedule together set the guidance strength.
     WARNING: scale and grad_clip are redundant once the clip binds. TweedieGuidance
     tracks the clipped fraction (see clip_fraction) so saturation is visible.
 
     vdw_buffer / vdw_cutoff / vdw_rec_rec_ratio / bond_buffer / angle_buffer
-    default to the v10 training values below; run_inference also syncs any of
+    default to the training values below; run_inference also syncs any of
     them not set explicitly in the YAML from the checkpoint's loss config.
     """
     enabled: bool = False
@@ -279,7 +279,7 @@ class TweedieGuidance:
         }
 
     def _physics_energy(self, ctx: Dict[str, torch.Tensor]) -> torch.Tensor:
-        """Per-sample weighted sum of the v10 physics terms [B]."""
+        """Per-sample weighted sum of the physics terms [B]."""
         cfg = self.config
         energy = ctx['x_1_pred'].new_zeros(ctx['x_1_pred'].shape[0])
         if cfg.bond_coef > 0:

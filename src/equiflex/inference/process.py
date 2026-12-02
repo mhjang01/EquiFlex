@@ -1,4 +1,4 @@
-"""Inference data preparation, validation, and loading for EquiFlex (v10).
+"""Inference data preparation, validation, and loading for EquiFlex.
 
 Provides the unified inference featurization and loading API consumed by
 ``scripts/run_inference.py``, ``scripts/run_hts.py``, and programmatic callers.
@@ -457,7 +457,7 @@ def prepare_system(
 
 
 class InferenceProcessor:
-    """Programmatic v10 complex processor (reference ligand SDF + target SMILES -> sampler dict)."""
+    """Programmatic complex processor (reference ligand SDF + target SMILES -> sampler dict)."""
 
     def __init__(
         self,

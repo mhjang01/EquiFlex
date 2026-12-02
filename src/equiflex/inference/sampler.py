@@ -1,5 +1,5 @@
 """
-Flow matching inference sampler for EquiFlex (v10).
+Flow matching inference sampler for EquiFlex.
 
 Integrates the learned velocity field from t=0 (noise) to t=1 (data)
 using Euler integration with configurable time scheduling.

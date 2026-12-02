@@ -23,7 +23,7 @@ CHEMISTRY_KEYS = (
 
 # Released slim weights (weights/weights.ckpt) and the full training checkpoint
 # (step41000.ckpt) carry bit-identical EMA model parameters.
-EQUIVALENT_V10_SHA256S = frozenset({
+EQUIVALENT_BACKBONE_SHA256S = frozenset({
     '74290b6a0511d5f33a16aa41241fc2e02a976fc85f947b06d1f6baed95f10a42',
     '1618beb485e2ae3b5105c1279e02bdc290ce5e908e666e65713b09ac9cbf21e7',
 })
@@ -34,7 +34,7 @@ def are_backbone_shas_equivalent(sha_a: str | None, sha_b: str | None) -> bool:
         return False
     if sha_a == sha_b:
         return True
-    return sha_a in EQUIVALENT_V10_SHA256S and sha_b in EQUIVALENT_V10_SHA256S
+    return sha_a in EQUIVALENT_BACKBONE_SHA256S and sha_b in EQUIVALENT_BACKBONE_SHA256S
 
 
 def sha256(path):

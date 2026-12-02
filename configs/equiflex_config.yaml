@@ -1,11 +1,9 @@
 # =============================================================================
-# EquiFlex v10 512 (first v10 launch, 2026-10-23)
+# EquiFlex (ns=512, 6 atom + 6 geometric layers, 76.4M params)
 # =============================================================================
-# All v10 flags (see .omc/plans/v10_arch.md), entity triangle scope, naive TP,
-# narrow and deep: ns 512 (8 atom heads x 64), nv 32 / 8 geo heads (4 vec/head),
-# 6 atom + 6 geometric layers, outer-product-mean (c=32) single->pair mixing,
-# gradient checkpointing every 2 layers. 76.4M params. Sweep at N=494, bs 8:
-# 23 GiB (extrapolated), 2.31 s/step on a 3090 = v9's step time.
+# Entity triangle scope, naive tensor product, ns=512 (8 atom heads x 64),
+# nv=32 / 8 geo heads (4 vec/head), outer-product-mean (c=32) single->pair
+# mixing, gradient checkpointing every 2 layers.
 #
 model:
   # Input dimensions (from featurization)
@@ -56,7 +54,7 @@ model:
 
   # Chemistry trunk is intra-molecular (rec<->lig coupling deferred to flow trunk)
 
-  # v10 architecture flags (Part A of .omc/plans/v10_arch.md)
+  # Chemistry trunk architecture flags
   chem_ffn_mult: 4
   chem_pair_transition_mult: 2
   tp_method: naive
@@ -143,7 +141,7 @@ optimizer:
 # Scheduler
 # =============================================================================
 scheduler:
-  warmup_steps: 2000   # v10 has many zero-init paths + 6 fresh chem layers; v9 used 1000
+  warmup_steps: 2000
   start_factor: 1.0e-3
   end_factor: 1.0e-5
 
@@ -160,7 +158,7 @@ ema:
 logging:
   use_wandb: false              # no outbound network: CSV logger instead
   wandb_project: 'flex'
-  wandb_run_name: v10_512
+  wandb_run_name: equiflex_512
   wandb_entity: null
   log_every_n_steps: 100
   watch_model: true

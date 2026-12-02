@@ -1,4 +1,4 @@
-"""End-to-end EquiFlex (v10) inference: receptor structure + pocket residues + SMILES.
+"""End-to-end EquiFlex inference: receptor structure + pocket residues + SMILES.
 
 ``equiflex.prep.parse.parse_structure`` loads ``.pdb`` / ``.ent`` or ``.cif`` / ``.mmcif``.
 

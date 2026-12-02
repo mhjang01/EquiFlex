@@ -1,5 +1,5 @@
 """
-Loss functions for Flex v10 model training and physics guidance.
+Loss functions for EquiFlex model training and physics guidance.
 
 Includes:
 - Flow matching loss (direct velocity MSE)
@@ -644,7 +644,7 @@ class ChiralAtomLoss(AuxiliaryLoss):
 
 @dataclass
 class LossConfig:
-    """Configuration for v10 loss functions."""
+    """Configuration for loss functions."""
 
     # Unrolling
     num_unrolls: int = 1
