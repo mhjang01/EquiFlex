@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+DEFAULT_EQUIFLEX_CHECKPOINT = Path(__file__).resolve().parents[3] / 'weights' / 'weights.ckpt'
+
 CHEMISTRY_KEYS = (
     'rec_atom_feats', 'rec_atom_ref_coords', 'rec_constraint_matrix', 'rec_bond_feats',
     'rec_uid_vec', 'esm_embeddings', 'lig_atom_feats', 'lig_atom_ref_coords',

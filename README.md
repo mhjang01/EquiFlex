@@ -50,6 +50,7 @@ src/equiflex/
   dataprep/     dataset parse + featurize entrypoints
 scripts/
   run_inference.py           single-system CLI or batch YAML inference + PMF-Hybrid scoring
+  run_crossdock.py           CrossDock inference, PMF-Hybrid selection, and PoseBusters evaluation
   run_hts.py                 high-throughput screening of a SMILES library against one pocket
   select_pocket.py           pocket residues & catalytic metal ions at the 5.0 Å training cutoff
   train.py                   EquiFlex flow-matching training entrypoint
@@ -230,6 +231,71 @@ Outputs in `output_root`:
 
 Re-running with the same `output_root` automatically resumes from prepared
 shards and already-scored ligands.
+
+## Cross-docking inference & PoseBusters evaluation
+
+`scripts/run_crossdock.py` provides an end-to-end pipeline for the **CrossDock**
+benchmark (covering apo/ensemble/AF2 cross-docking subsets such as `ApoRef`,
+`CASF2016`, `DUDE27_HoloEns`, `Ensemble/CDK2`, `Ensemble/EGFR`, `Ensemble/FXA`,
+and `GPCR_AF2`), combining:
+
+1. **Pocket preparation** (5.0 Å training cutoff + automatic pocket metal ion
+   detection + ESM-3 / Uni-Mol featurization; skipped automatically when
+   `system_data/` is already present or reused via `--system-data-root`).
+2. **Unbranched CrossDock sampling + in-pass `pmf_hybrid` scoring** (default:
+   `--num-samples 40`, `--num-steps 20`, `--guidance-scale 300.0`, snatching
+   `q_chem` directly from the Flow Matching chemistry trunk and recording
+   symmetry-corrected ligand RMSD for every generated pose).
+3. **PoseBusters evaluation (`PB-valid` & `ligand RMSD < 2.0 Å`)**: runs
+   `PoseBusters('redock')` on each system's top-1 `pmf_hybrid` pose against its
+   own jointly sampled receptor (`complex.cif`), excluding `rmsd_*` from the
+   `pb_valid` conjunction and reporting both overall and per-subset success
+   rates.
+
+### Usage
+
+Single GPU (prepare, sample, score, and evaluate in one command):
+
+```bash
+uv run python scripts/run_crossdock.py \
+    --crossdock-root /path/to/CrossDock \
+    --output-dir ./crossdock_output \
+    --pb-workers 8
+```
+
+The script discovers `<subset>/<case>/{protein.pdb,ligand.sdf}` (and nested
+`Ensemble/<target>/<case>/`) automatically. You can also pass a batch YAML
+manifest via `--config`, filter subsets (`--subset ApoRef --subset GPCR_AF2`),
+or cap the run (`--limit 10`) for a quick smoke test.
+
+Multi-GPU sharded inference followed by merged PoseBusters evaluation:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/run_crossdock.py \
+    --crossdock-root /path/to/CrossDock --output-dir ./crossdock_output \
+    --num-shards 2 --shard-idx 0 --skip-eval &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/run_crossdock.py \
+    --crossdock-root /path/to/CrossDock --output-dir ./crossdock_output \
+    --num-shards 2 --shard-idx 1 --skip-eval &
+wait
+
+uv run python scripts/run_crossdock.py \
+    --crossdock-root /path/to/CrossDock --output-dir ./crossdock_output \
+    --eval-only --pb-workers 10
+```
+
+### Outputs
+
+| File | Content |
+|---|---|
+| `predictions/<system_id>/results.pt` | All sampled coordinates, `pmf_hybrid`, `physics_loss`, `ligand_rmsd`, and `best_sample` |
+| `predictions/<system_id>/sample_<best>/{complex.cif,ligand.sdf}` | Top-1 selected pose (or all poses with `--save-all-poses`) |
+| `pmf_scores.csv` | Per-pose `pmf_hybrid` and auxiliary PMF-MDN scores |
+| `rmsd_all.csv` | Per-pose symmetry-corrected ligand RMSD across all samples |
+| `selected_poses.csv` | Full PoseBusters check table, `rmsd`, `pb_valid`, `lig_success`, and `lig_success_pb` for every top-1 pose |
+| `summary.csv` | Overall median RMSD, `RMSD < 2 Å (%)`, `PB-valid (%)`, `PB-valid & RMSD < 2 Å (%)`, and best-of-N oracle |
+| `by_subset.csv` | Same metrics broken down by CrossDock subset and `All` |
+| `eval_metadata.json` | PoseBusters version, check list, selector, and evaluation protocol metadata |
 
 ## Training
 
